@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -252,3 +253,46 @@ class OllamaClient:
         if not isinstance(embedding, list) or not embedding:
             raise OllamaError("Ollama returned an empty embedding vector.")
         return [float(x) for x in embedding]
+
+    async def describe_image(
+        self,
+        image_bytes: bytes,
+        prompt: str = "Briefly summarize what is visible on the user's screen in 1-2 sentences.",
+        model: str | None = None,
+    ) -> str:
+        target_model = model or self.default_model
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        payload = {
+            "model": target_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                    "images": [b64],
+                }
+            ],
+            "stream": False,
+        }
+        timeout = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                )
+        except httpx.ConnectError as exc:
+            raise OllamaError(f"Cannot connect to Ollama at {self.base_url}.") from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaError(f"Timed out waiting for vision response ({target_model}).") from exc
+        except httpx.HTTPError as exc:
+            raise OllamaError(f"Vision request failed: {exc}") from exc
+
+        if response.status_code == 404:
+            raise OllamaError(f"Model '{target_model}' was not found in Ollama.")
+        if response.status_code >= 400:
+            raise OllamaError(f"Ollama returned HTTP {response.status_code}.")
+
+        data = response.json()
+        if data.get("error"):
+            raise OllamaError(str(data["error"]))
+        return ((data.get("message") or {}).get("content") or "").strip()

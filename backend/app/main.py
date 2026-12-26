@@ -22,8 +22,11 @@ from .conversations import (
     save_conversation,
     validate_conversation_id,
 )
+from .gemini_client import GeminiClient, GeminiError, GeminiRateLimitError
 from .memory_manager import MemoryManager, MemoryName
 from .ollama_client import OllamaClient, OllamaError
+from .privacy_gate import PrivacyGateError, redact_text
+from .screen_watcher import ScreenWatcher
 from .style_analyzer import analyze_and_update_style
 from .vector_store import VectorStore
 
@@ -53,6 +56,22 @@ class MemoryExtractRequest(BaseModel):
     conversation_id: str = Field(..., min_length=1)
 
 
+class WatchStartRequest(BaseModel):
+    region: str | None = None
+
+
+class GeminiPrepareRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    include_latest_screenshot: bool = False
+
+
+class GeminiSendRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    approved: bool = False
+    attach_image: bool = False
+    image_explicitly_approved: bool = False
+
+
 def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -64,6 +83,8 @@ ollama_client = OllamaClient(
 )
 memory_manager = MemoryManager(settings)
 vector_store = VectorStore(settings)
+screen_watcher = ScreenWatcher(settings, ollama_client=ollama_client)
+gemini_client = GeminiClient(settings)
 _background_tasks: set[asyncio.Task[None]] = set()
 
 
@@ -116,6 +137,7 @@ async def _post_turn_tasks(
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     memory_manager.ensure_initialized()
     yield
+    screen_watcher.stop()
     for task in list(_background_tasks):
         task.cancel()
 
@@ -136,7 +158,106 @@ app.add_middleware(
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return await ollama_client.check_health()
+    status = await ollama_client.check_health()
+    status["gemini_configured"] = bool(settings.gemini_api_key.strip())
+    status["gemini_model"] = settings.gemini_model
+    return status
+
+
+@app.get("/api/watch/status")
+async def watch_status() -> dict[str, Any]:
+    return screen_watcher.status()
+
+
+@app.post("/api/watch/start")
+async def watch_start(payload: WatchStartRequest | None = None) -> dict[str, Any]:
+    try:
+        return screen_watcher.start(payload.region if payload else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/watch/stop")
+async def watch_stop() -> dict[str, Any]:
+    return screen_watcher.stop()
+
+
+@app.post("/api/watch/resume")
+async def watch_resume() -> dict[str, Any]:
+    return screen_watcher.resume()
+
+
+@app.get("/api/watch/events")
+async def watch_events(request: Request) -> StreamingResponse:
+    queue = screen_watcher.subscribe()
+
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            yield _sse_event("status", screen_watcher.status())
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield _sse_event(item["event"], item["data"])
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            screen_watcher.unsubscribe(queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/gemini/prepare")
+async def gemini_prepare(payload: GeminiPrepareRequest) -> dict[str, Any]:
+    redacted = redact_text(payload.prompt)
+    frame_preview = (
+        screen_watcher.get_latest_frame_data_url()
+        if payload.include_latest_screenshot
+        else None
+    )
+    return {
+        "redacted_prompt": redacted["redacted_text"],
+        "redactions": redacted["redactions"],
+        "had_redactions": redacted["had_redactions"],
+        "has_screenshot": frame_preview is not None,
+        "screenshot_preview_data_url": frame_preview,
+        "gemini_model": settings.gemini_model,
+        "gemini_configured": bool(settings.gemini_api_key.strip()),
+        "max_output_tokens": settings.gemini_max_output_tokens,
+    }
+
+
+@app.post("/api/gemini/send")
+async def gemini_send(payload: GeminiSendRequest) -> dict[str, Any]:
+    image_bytes = (
+        screen_watcher.get_latest_frame_bytes()
+        if payload.attach_image and payload.image_explicitly_approved
+        else None
+    )
+    try:
+        return await asyncio.to_thread(
+            gemini_client.generate,
+            prompt=payload.prompt,
+            approved=payload.approved,
+            attach_image=payload.attach_image,
+            image_explicitly_approved=payload.image_explicitly_approved,
+            image_bytes=image_bytes,
+        )
+    except PrivacyGateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GeminiRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except GeminiError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/conversations")

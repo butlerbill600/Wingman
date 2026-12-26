@@ -1,5 +1,6 @@
 export type Role = "user" | "assistant" | "system";
 export type MemoryName = "memory" | "style_profile";
+export type WatchState = "stopped" | "watching" | "paused";
 
 export interface ChatMessage {
   role: Role;
@@ -26,6 +27,8 @@ export interface HealthStatus {
   model_available: boolean;
   embed_model?: string;
   embed_model_available?: boolean;
+  gemini_configured?: boolean;
+  gemini_model?: string;
   installed_models: string[];
   ollama_base_url: string;
   error: string | null;
@@ -54,6 +57,43 @@ export interface RebuildIndexResult {
   skipped_files: number;
   removed_files: number;
   total_chunks: number;
+}
+
+export interface WatchStatus {
+  state: WatchState;
+  region: string | null;
+  interval_seconds: number;
+  idle_timeout_seconds: number;
+  last_capture_at: string | null;
+  last_hash: string | null;
+  unchanged_seconds: number;
+  idle_prompted: boolean;
+  latest_observation: string | null;
+  has_frame: boolean;
+  error: string | null;
+}
+
+export interface RedactionItem {
+  category: string;
+  count: number;
+}
+
+export interface GeminiPrepareResult {
+  redacted_prompt: string;
+  redactions: RedactionItem[];
+  had_redactions: boolean;
+  has_screenshot: boolean;
+  screenshot_preview_data_url: string | null;
+  gemini_model: string;
+  gemini_configured: boolean;
+  max_output_tokens: number;
+}
+
+export interface GeminiSendResult {
+  response: string;
+  model: string;
+  max_output_tokens: number;
+  image_sent: boolean;
 }
 
 export interface StreamCallbacks {

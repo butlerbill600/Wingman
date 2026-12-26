@@ -2,12 +2,15 @@ import type {
   ChatMessage,
   ConversationDetail,
   ConversationSummary,
+  GeminiPrepareResult,
+  GeminiSendResult,
   HealthStatus,
   MemoryDocument,
   MemoryName,
   RebuildIndexResult,
   SearchResult,
   StreamCallbacks,
+  WatchStatus,
 } from "./types";
 
 async function extractError(response: Response, fallback: string): Promise<string> {
@@ -194,4 +197,80 @@ export async function streamChat(
   if (remaining) {
     processEventBlock(remaining);
   }
+}
+
+export async function fetchWatchStatus(): Promise<WatchStatus> {
+  const response = await fetch("/api/watch/status");
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to fetch Watch Mode status"));
+  }
+  return (await response.json()) as WatchStatus;
+}
+
+export async function startWatch(region?: string): Promise<WatchStatus> {
+  const response = await fetch("/api/watch/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ region: region?.trim() || null }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to start Watch Mode"));
+  }
+  return (await response.json()) as WatchStatus;
+}
+
+export async function stopWatch(): Promise<WatchStatus> {
+  const response = await fetch("/api/watch/stop", { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to stop Watch Mode"));
+  }
+  return (await response.json()) as WatchStatus;
+}
+
+export async function resumeWatch(): Promise<WatchStatus> {
+  const response = await fetch("/api/watch/resume", { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to resume Watch Mode"));
+  }
+  return (await response.json()) as WatchStatus;
+}
+
+export async function prepareGeminiEscalation(
+  prompt: string,
+  includeLatestScreenshot: boolean,
+): Promise<GeminiPrepareResult> {
+  const response = await fetch("/api/gemini/prepare", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt,
+      include_latest_screenshot: includeLatestScreenshot,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to prepare Gemini prompt"));
+  }
+  return (await response.json()) as GeminiPrepareResult;
+}
+
+export async function sendGeminiEscalation(params: {
+  prompt: string;
+  approved: boolean;
+  attachImage: boolean;
+  imageExplicitlyApproved: boolean;
+}): Promise<GeminiSendResult> {
+  const response = await fetch("/api/gemini/send", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt: params.prompt,
+      approved: params.approved,
+      attach_image: params.attachImage,
+      image_explicitly_approved: params.imageExplicitlyApproved,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Gemini request failed"));
+  }
+  return (await response.json()) as GeminiSendResult;
 }
