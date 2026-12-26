@@ -20,9 +20,15 @@ def _model_matches(configured: str, installed: list[str]) -> bool:
 
 
 class OllamaClient:
-    def __init__(self, base_url: str, default_model: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        default_model: str,
+        embed_model: str = "nomic-embed-text",
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
+        self.embed_model = embed_model
 
     async def check_health(self, model: str | None = None) -> dict[str, Any]:
         target_model = model or self.default_model
@@ -37,6 +43,8 @@ class OllamaClient:
                 "ollama_reachable": False,
                 "model": target_model,
                 "model_available": False,
+                "embed_model": self.embed_model,
+                "embed_model_available": False,
                 "installed_models": [],
                 "ollama_base_url": self.base_url,
                 "error": (
@@ -50,6 +58,8 @@ class OllamaClient:
                 "ollama_reachable": False,
                 "model": target_model,
                 "model_available": False,
+                "embed_model": self.embed_model,
+                "embed_model_available": False,
                 "installed_models": [],
                 "ollama_base_url": self.base_url,
                 "error": (
@@ -63,6 +73,8 @@ class OllamaClient:
                 "ollama_reachable": False,
                 "model": target_model,
                 "model_available": False,
+                "embed_model": self.embed_model,
+                "embed_model_available": False,
                 "installed_models": [],
                 "ollama_base_url": self.base_url,
                 "error": f"Error checking Ollama at {self.base_url}: {exc}",
@@ -71,6 +83,7 @@ class OllamaClient:
         models_raw = payload.get("models") or []
         installed = [m.get("name", "") for m in models_raw if m.get("name")]
         available = _model_matches(target_model, installed)
+        embed_available = _model_matches(self.embed_model, installed)
         error = None
         if not available:
             error = (
@@ -83,6 +96,8 @@ class OllamaClient:
             "ollama_reachable": True,
             "model": target_model,
             "model_available": available,
+            "embed_model": self.embed_model,
+            "embed_model_available": embed_available,
             "installed_models": installed,
             "ollama_base_url": self.base_url,
             "error": error,
@@ -153,3 +168,87 @@ class OllamaClient:
             ) from exc
         except httpx.HTTPError as exc:
             raise OllamaError(f"Ollama request failed: {exc}") from exc
+
+    async def chat_complete(
+        self,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+    ) -> str:
+        target_model = model or self.default_model
+        payload = {
+            "model": target_model,
+            "messages": messages,
+            "stream": False,
+        }
+        timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                )
+        except httpx.ConnectError as exc:
+            raise OllamaError(
+                f"Cannot connect to Ollama at {self.base_url}."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaError(
+                f"Timed out waiting for Ollama ({target_model})."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise OllamaError(f"Ollama request failed: {exc}") from exc
+
+        if response.status_code == 404:
+            raise OllamaError(
+                f"Model '{target_model}' was not found in Ollama."
+            )
+        if response.status_code >= 400:
+            raise OllamaError(f"Ollama returned HTTP {response.status_code}.")
+
+        data = response.json()
+        if data.get("error"):
+            raise OllamaError(str(data["error"]))
+        return ((data.get("message") or {}).get("content") or "").strip()
+
+    async def embed_text(
+        self,
+        text: str,
+        model: str | None = None,
+    ) -> list[float]:
+        target_model = model or self.embed_model
+        timeout = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/embeddings",
+                    json={"model": target_model, "prompt": text},
+                )
+        except httpx.ConnectError as exc:
+            raise OllamaError(
+                f"Cannot connect to Ollama at {self.base_url} for embeddings."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaError(
+                f"Timed out generating embeddings with '{target_model}'."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise OllamaError(f"Embedding request failed: {exc}") from exc
+
+        if response.status_code == 404:
+            raise OllamaError(
+                f"Embedding model '{target_model}' is not installed in Ollama. "
+                f"Run `ollama pull {target_model}` to enable semantic search."
+            )
+        if response.status_code >= 400:
+            raise OllamaError(f"Ollama embeddings returned HTTP {response.status_code}.")
+
+        data = response.json()
+        if data.get("error"):
+            raise OllamaError(str(data["error"]))
+
+        embedding = data.get("embedding")
+        if not isinstance(embedding, list) or not embedding:
+            raise OllamaError("Ollama returned an empty embedding vector.")
+        return [float(x) for x in embedding]

@@ -3,13 +3,27 @@ import type {
   ConversationDetail,
   ConversationSummary,
   HealthStatus,
+  MemoryDocument,
+  MemoryName,
+  RebuildIndexResult,
+  SearchResult,
   StreamCallbacks,
 } from "./types";
+
+async function extractError(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { detail?: string };
+    if (body.detail) return body.detail;
+  } catch {
+    // ignore non-JSON errors
+  }
+  return `${fallback} (HTTP ${response.status}).`;
+}
 
 export async function fetchHealth(): Promise<HealthStatus> {
   const response = await fetch("/api/health");
   if (!response.ok) {
-    throw new Error(`Backend health check failed (HTTP ${response.status}).`);
+    throw new Error(await extractError(response, "Backend health check failed"));
   }
   return (await response.json()) as HealthStatus;
 }
@@ -17,7 +31,7 @@ export async function fetchHealth(): Promise<HealthStatus> {
 export async function fetchConversations(): Promise<ConversationSummary[]> {
   const response = await fetch("/api/conversations");
   if (!response.ok) {
-    throw new Error(`Failed to load conversations (HTTP ${response.status}).`);
+    throw new Error(await extractError(response, "Failed to load conversations"));
   }
   const data = (await response.json()) as { conversations: ConversationSummary[] };
   return data.conversations;
@@ -26,7 +40,7 @@ export async function fetchConversations(): Promise<ConversationSummary[]> {
 export async function fetchConversation(id: string): Promise<ConversationDetail> {
   const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`);
   if (!response.ok) {
-    throw new Error(`Failed to load conversation (HTTP ${response.status}).`);
+    throw new Error(await extractError(response, "Failed to load conversation"));
   }
   return (await response.json()) as ConversationDetail;
 }
@@ -36,8 +50,52 @@ export async function deleteConversation(id: string): Promise<void> {
     method: "DELETE",
   });
   if (!response.ok) {
-    throw new Error(`Failed to delete conversation (HTTP ${response.status}).`);
+    throw new Error(await extractError(response, "Failed to delete conversation"));
   }
+}
+
+export async function fetchMemory(name: MemoryName): Promise<MemoryDocument> {
+  const response = await fetch(`/api/memory/${encodeURIComponent(name)}`);
+  if (!response.ok) {
+    throw new Error(await extractError(response, `Failed to load ${name}`));
+  }
+  return (await response.json()) as MemoryDocument;
+}
+
+export async function updateMemory(
+  name: MemoryName,
+  content: string,
+): Promise<MemoryDocument> {
+  const response = await fetch(`/api/memory/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content }),
+  });
+  if (!response.ok) {
+    throw new Error(await extractError(response, `Failed to save ${name}`));
+  }
+  return (await response.json()) as MemoryDocument;
+}
+
+export async function searchMemory(
+  query: string,
+  limit = 6,
+): Promise<SearchResult[]> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  const response = await fetch(`/api/search?${params.toString()}`);
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Semantic search failed"));
+  }
+  const data = (await response.json()) as { results: SearchResult[] };
+  return data.results;
+}
+
+export async function rebuildIndex(): Promise<RebuildIndexResult> {
+  const response = await fetch("/api/index/rebuild", { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Index rebuild failed"));
+  }
+  return (await response.json()) as RebuildIndexResult;
 }
 
 export async function streamChat(
@@ -59,16 +117,7 @@ export async function streamChat(
   });
 
   if (!response.ok) {
-    let message = `Chat request failed (HTTP ${response.status}).`;
-    try {
-      const errBody = (await response.json()) as { detail?: string };
-      if (errBody.detail) {
-        message = errBody.detail;
-      }
-    } catch {
-      // keep default HTTP message
-    }
-    callbacks.onError(message);
+    callbacks.onError(await extractError(response, "Chat request failed"));
     return;
   }
 

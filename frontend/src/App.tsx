@@ -8,8 +8,14 @@ import {
   streamChat,
 } from "./api";
 import { ChatWindow } from "./components/ChatWindow";
+import { MemoryEditorModal } from "./components/MemoryEditorModal";
 import { MemorySidebar } from "./components/MemorySidebar";
-import type { ChatMessage, ConversationSummary, HealthStatus } from "./types";
+import type {
+  ChatMessage,
+  ConversationSummary,
+  HealthStatus,
+  MemoryName,
+} from "./types";
 
 export function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -19,6 +25,7 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [editingMemory, setEditingMemory] = useState<MemoryName | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -195,6 +202,7 @@ export function App() {
         onNewChat={handleNewChat}
         onSelectConversation={(id) => void handleSelectConversation(id)}
         onDeleteConversation={(id) => void handleDeleteConversation(id)}
+        onOpenMemory={(name) => setEditingMemory(name)}
       />
 
       <main className="main-pane">
@@ -222,6 +230,11 @@ export function App() {
           onStop={handleStop}
         />
       </main>
+
+      <MemoryEditorModal
+        memoryName={editingMemory}
+        onClose={() => setEditingMemory(null)}
+      />
     </div>
   );
 }
