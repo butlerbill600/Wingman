@@ -12,6 +12,8 @@ const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 
 let mainWindow = null;
 let backendProcess = null;
+let ollamaProcess = null;
+let managedOllamaSpawned = false;
 let isQuitting = false;
 
 function getProjectRoot() {
@@ -41,7 +43,35 @@ function resolveBackendPaths() {
     }
   }
 
-  return { backendDir: path.join(process.resourcesPath, "backend"), uvicornBin: path.join(process.resourcesPath, "backend", ".venv", "bin", "uvicorn") };
+  return {
+    backendDir: path.join(process.resourcesPath, "backend"),
+    uvicornBin: path.join(process.resourcesPath, "backend", ".venv", "bin", "uvicorn"),
+  };
+}
+
+function resolveOllamaBinary() {
+  const candidates = [
+    process.env.WINGMAN_OLLAMA_BIN,
+    "/opt/homebrew/bin/ollama",
+    "/usr/local/bin/ollama",
+    "/Applications/Ollama.app/Contents/Resources/ollama",
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, "ollama");
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
 }
 
 function httpGetJson(url, timeoutMs = 2000) {
@@ -81,22 +111,89 @@ async function checkOllamaRunning() {
     return {
       running: false,
       message:
-        "Ollama does not appear to be running on 127.0.0.1:11434. Open the Ollama app or run `ollama serve` in your terminal.",
+        "Ollama does not appear to be running on 127.0.0.1:11434. Install/open Ollama or run `ollama serve` in your terminal.",
     };
   }
 }
 
-async function waitForBackend(timeoutMs = 15000) {
+async function waitForUrl(url, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      await httpGetJson(`${BACKEND_URL}/api/health`, 1500);
+      await httpGetJson(url, 1500);
       return true;
     } catch {
       await new Promise((r) => setTimeout(r, 250));
     }
   }
   return false;
+}
+
+function startOllama() {
+  const ollamaBin = resolveOllamaBinary();
+  if (!ollamaBin) {
+    console.warn("Ollama binary not found in standard macOS paths.");
+    return null;
+  }
+
+  const basePath = process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin";
+  const augmentedPath = `/opt/homebrew/bin:/usr/local/bin:${basePath}`;
+
+  try {
+    const child = spawn(ollamaBin, ["serve"], {
+      env: { ...process.env, PATH: augmentedPath },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    child.stdout.on("data", (data) => {
+      process.stdout.write(`[ollama] ${data}`);
+    });
+    child.stderr.on("data", (data) => {
+      process.stderr.write(`[ollama] ${data}`);
+    });
+    child.on("error", (err) => {
+      console.warn(`Failed to start ollama serve: ${err.message}`);
+      if (ollamaProcess === child) {
+        ollamaProcess = null;
+        managedOllamaSpawned = false;
+      }
+    });
+    child.on("exit", (code, signal) => {
+      if (!isQuitting) {
+        console.warn(
+          `Managed ollama serve exited (code=${code}, signal=${signal})`,
+        );
+      }
+      if (ollamaProcess === child) {
+        ollamaProcess = null;
+      }
+    });
+
+    ollamaProcess = child;
+    managedOllamaSpawned = true;
+    return child;
+  } catch (err) {
+    console.warn(`Unable to spawn ollama serve: ${err.message}`);
+    return null;
+  }
+}
+
+async function ensureOllamaStarted() {
+  const initial = await checkOllamaRunning();
+  if (initial.running) {
+    return initial;
+  }
+
+  const child = startOllama();
+  if (!child) {
+    return initial;
+  }
+
+  const ready = await waitForUrl(OLLAMA_TAGS_URL, 8000);
+  if (ready) {
+    return { running: true, message: null };
+  }
+  return checkOllamaRunning();
 }
 
 function startBackend() {
@@ -143,23 +240,26 @@ function startBackend() {
   return child;
 }
 
-function stopBackend() {
+function terminateChild(getChild, clearChild) {
   return new Promise((resolve) => {
-    if (!backendProcess || backendProcess.killed) {
+    const child = getChild();
+    if (!child || child.killed) {
+      clearChild();
       resolve();
       return;
     }
 
-    const child = backendProcess;
     const forceTimer = setTimeout(() => {
       if (!child.killed) {
         child.kill("SIGKILL");
       }
+      clearChild();
       resolve();
     }, 2000);
 
     child.once("exit", () => {
       clearTimeout(forceTimer);
+      clearChild();
       resolve();
     });
 
@@ -167,7 +267,31 @@ function stopBackend() {
   });
 }
 
-async function createMainWindow() {
+function stopBackend() {
+  return terminateChild(
+    () => backendProcess,
+    () => {
+      backendProcess = null;
+    },
+  );
+}
+
+function stopManagedOllama() {
+  if (!managedOllamaSpawned) {
+    return Promise.resolve();
+  }
+  return terminateChild(
+    () => ollamaProcess,
+    () => {
+      ollamaProcess = null;
+      managedOllamaSpawned = false;
+    },
+  );
+}
+
+async function createMainWindow(initialOllamaStatus = null) {
+  const isMac = process.platform === "darwin";
+
   mainWindow = new BrowserWindow({
     width: 1240,
     height: 840,
@@ -175,7 +299,17 @@ async function createMainWindow() {
     minHeight: 620,
     show: !IS_SMOKE_TEST,
     title: "Wingman",
-    backgroundColor: "#0d1117",
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 16, y: 16 },
+          vibrancy: "under-window",
+          visualEffectState: "active",
+          backgroundColor: "#00000000",
+        }
+      : {
+          backgroundColor: "#0d1117",
+        }),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -196,7 +330,7 @@ async function createMainWindow() {
     await mainWindow.loadFile(indexPath);
   }
 
-  const ollamaStatus = await checkOllamaRunning();
+  const ollamaStatus = initialOllamaStatus || (await checkOllamaRunning());
   mainWindow.webContents.send("wingman:ollama-status", ollamaStatus);
 
   mainWindow.on("closed", () => {
@@ -212,29 +346,38 @@ app.whenReady().then(async () => {
   let backendReady = false;
   let managedBackendSpawned = false;
 
-  try {
-    await httpGetJson(`${BACKEND_URL}/api/health`, 1000);
-    backendReady = true;
-  } catch {
-    const child = startBackend();
-    managedBackendSpawned = Boolean(child);
-    backendReady = await waitForBackend(15000);
-  }
+  const backendStartup = (async () => {
+    try {
+      await httpGetJson(`${BACKEND_URL}/api/health`, 1000);
+      backendReady = true;
+    } catch {
+      const child = startBackend();
+      managedBackendSpawned = Boolean(child);
+      backendReady = await waitForUrl(`${BACKEND_URL}/api/health`, 15000);
+    }
+  })();
 
-  await createMainWindow();
+  const [_, ollamaStatus] = await Promise.all([
+    backendStartup,
+    ensureOllamaStarted(),
+  ]);
+
+  await createMainWindow(ollamaStatus);
 
   if (IS_SMOKE_TEST) {
-    const ollama = await checkOllamaRunning();
     isQuitting = true;
-    await stopBackend();
+    const spawnedOllama = managedOllamaSpawned;
+    await Promise.all([stopBackend(), stopManagedOllama()]);
     console.log(
       JSON.stringify({
         smoke_test: "ok",
         backend_port: BACKEND_PORT,
         managed_backend_spawned: managedBackendSpawned,
         backend_ready: backendReady,
-        backend_stopped: backendProcess === null || backendProcess.killed,
-        ollama_running: ollama.running,
+        backend_stopped: backendProcess === null,
+        managed_ollama_spawned: spawnedOllama,
+        ollama_running: ollamaStatus.running,
+        ollama_stopped: !spawnedOllama || ollamaProcess === null,
         window_loaded: Boolean(mainWindow),
       }),
     );
@@ -249,10 +392,12 @@ app.on("activate", async () => {
 });
 
 app.on("before-quit", async (event) => {
-  if (backendProcess && !isQuitting) {
+  const hasManagedChildren =
+    Boolean(backendProcess) || (managedOllamaSpawned && Boolean(ollamaProcess));
+  if (hasManagedChildren && !isQuitting) {
     event.preventDefault();
     isQuitting = true;
-    await stopBackend();
+    await Promise.all([stopBackend(), stopManagedOllama()]);
     app.quit();
   } else {
     isQuitting = true;

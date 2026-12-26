@@ -351,8 +351,10 @@ export function App() {
     }
   };
 
+  const isElectron = Boolean(window.wingmanDesktop?.isElectron);
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${isElectron ? "app-shell--electron" : ""}`}>
       <MemorySidebar
         conversations={conversations}
         activeConversationId={activeConversationId}
