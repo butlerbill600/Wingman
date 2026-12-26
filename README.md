@@ -50,3 +50,24 @@ npm run dev
 ```
 
 Open `http://127.0.0.1:5173` in your browser. All API calls proxy locally to `http://127.0.0.1:8000`, and conversations auto-save as readable Markdown under `data/conversations/`.
+
+## 4. Desktop App (Electron)
+
+Install root Electron dependencies once:
+
+```bash
+npm install
+```
+
+- **Development (hot reload with Vite + managed FastAPI backend):**
+  ```bash
+  npm run electron:dev
+  ```
+- **Run built desktop app locally:**
+  ```bash
+  npm run electron:start
+  ```
+- **Package macOS `.app` and `.dmg` (output in `release/`):**
+  ```bash
+  npm run dist:mac
+  ```

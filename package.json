@@ -1,0 +1,54 @@
+{
+  "name": "wingman-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wingman — Privacy-first local AI assistant and coding companion",
+  "main": "electron/main.js",
+  "scripts": {
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "electron:start": "npm run build:frontend && env -u ELECTRON_RUN_AS_NODE electron .",
+    "electron:dev": "concurrently -k \"npm run dev:frontend\" \"wait-on http://127.0.0.1:5173 && env -u ELECTRON_RUN_AS_NODE WINGMAN_DEV_URL=http://localhost:5173 electron .\"",
+    "dist:mac": "npm run build:frontend && electron-builder --mac"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12",
+    "wait-on": "^8.0.3"
+  },
+  "build": {
+    "appId": "com.wingman.desktop",
+    "productName": "Wingman",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "frontend/dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "backend/app",
+        "to": "backend/app"
+      },
+      {
+        "from": "backend/requirements.txt",
+        "to": "backend/requirements.txt"
+      },
+      {
+        "from": ".env.example",
+        "to": ".env.example"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dmg",
+        "dir"
+      ],
+      "hardenedRuntime": false
+    }
+  }
+}
