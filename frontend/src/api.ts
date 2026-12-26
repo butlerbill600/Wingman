@@ -13,6 +13,13 @@ import type {
   WatchStatus,
 } from "./types";
 
+export function apiUrl(path: string): string {
+  if (typeof window !== "undefined" && window.location.protocol === "file:") {
+    return `http://127.0.0.1:8000${path}`;
+  }
+  return path;
+}
+
 async function extractError(response: Response, fallback: string): Promise<string> {
   try {
     const body = (await response.json()) as { detail?: string };
@@ -24,7 +31,7 @@ async function extractError(response: Response, fallback: string): Promise<strin
 }
 
 export async function fetchHealth(): Promise<HealthStatus> {
-  const response = await fetch("/api/health");
+  const response = await fetch(apiUrl("/api/health"));
   if (!response.ok) {
     throw new Error(await extractError(response, "Backend health check failed"));
   }
@@ -32,7 +39,7 @@ export async function fetchHealth(): Promise<HealthStatus> {
 }
 
 export async function fetchConversations(): Promise<ConversationSummary[]> {
-  const response = await fetch("/api/conversations");
+  const response = await fetch(apiUrl("/api/conversations"));
   if (!response.ok) {
     throw new Error(await extractError(response, "Failed to load conversations"));
   }
@@ -41,7 +48,7 @@ export async function fetchConversations(): Promise<ConversationSummary[]> {
 }
 
 export async function fetchConversation(id: string): Promise<ConversationDetail> {
-  const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`);
+  const response = await fetch(apiUrl(`/api/conversations/${encodeURIComponent(id)}`));
   if (!response.ok) {
     throw new Error(await extractError(response, "Failed to load conversation"));
   }
@@ -49,7 +56,7 @@ export async function fetchConversation(id: string): Promise<ConversationDetail>
 }
 
 export async function deleteConversation(id: string): Promise<void> {
-  const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+  const response = await fetch(apiUrl(`/api/conversations/${encodeURIComponent(id)}`), {
     method: "DELETE",
   });
   if (!response.ok) {
@@ -58,7 +65,7 @@ export async function deleteConversation(id: string): Promise<void> {
 }
 
 export async function fetchMemory(name: MemoryName): Promise<MemoryDocument> {
-  const response = await fetch(`/api/memory/${encodeURIComponent(name)}`);
+  const response = await fetch(apiUrl(`/api/memory/${encodeURIComponent(name)}`));
   if (!response.ok) {
     throw new Error(await extractError(response, `Failed to load ${name}`));
   }
@@ -69,7 +76,7 @@ export async function updateMemory(
   name: MemoryName,
   content: string,
 ): Promise<MemoryDocument> {
-  const response = await fetch(`/api/memory/${encodeURIComponent(name)}`, {
+  const response = await fetch(apiUrl(`/api/memory/${encodeURIComponent(name)}`), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content }),
@@ -85,7 +92,7 @@ export async function searchMemory(
   limit = 6,
 ): Promise<SearchResult[]> {
   const params = new URLSearchParams({ q: query, limit: String(limit) });
-  const response = await fetch(`/api/search?${params.toString()}`);
+  const response = await fetch(apiUrl(`/api/search?${params.toString()}`));
   if (!response.ok) {
     throw new Error(await extractError(response, "Semantic search failed"));
   }
@@ -94,7 +101,7 @@ export async function searchMemory(
 }
 
 export async function rebuildIndex(): Promise<RebuildIndexResult> {
-  const response = await fetch("/api/index/rebuild", { method: "POST" });
+  const response = await fetch(apiUrl("/api/index/rebuild"), { method: "POST" });
   if (!response.ok) {
     throw new Error(await extractError(response, "Index rebuild failed"));
   }
@@ -109,7 +116,7 @@ export async function streamChat(
   },
   callbacks: StreamCallbacks,
 ): Promise<void> {
-  const response = await fetch("/api/chat", {
+  const response = await fetch(apiUrl("/api/chat"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -200,7 +207,7 @@ export async function streamChat(
 }
 
 export async function fetchWatchStatus(): Promise<WatchStatus> {
-  const response = await fetch("/api/watch/status");
+  const response = await fetch(apiUrl("/api/watch/status"));
   if (!response.ok) {
     throw new Error(await extractError(response, "Failed to fetch Watch Mode status"));
   }
@@ -208,7 +215,7 @@ export async function fetchWatchStatus(): Promise<WatchStatus> {
 }
 
 export async function startWatch(region?: string): Promise<WatchStatus> {
-  const response = await fetch("/api/watch/start", {
+  const response = await fetch(apiUrl("/api/watch/start"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ region: region?.trim() || null }),
@@ -220,7 +227,7 @@ export async function startWatch(region?: string): Promise<WatchStatus> {
 }
 
 export async function stopWatch(): Promise<WatchStatus> {
-  const response = await fetch("/api/watch/stop", { method: "POST" });
+  const response = await fetch(apiUrl("/api/watch/stop"), { method: "POST" });
   if (!response.ok) {
     throw new Error(await extractError(response, "Failed to stop Watch Mode"));
   }
@@ -228,7 +235,7 @@ export async function stopWatch(): Promise<WatchStatus> {
 }
 
 export async function resumeWatch(): Promise<WatchStatus> {
-  const response = await fetch("/api/watch/resume", { method: "POST" });
+  const response = await fetch(apiUrl("/api/watch/resume"), { method: "POST" });
   if (!response.ok) {
     throw new Error(await extractError(response, "Failed to resume Watch Mode"));
   }
@@ -239,7 +246,7 @@ export async function prepareGeminiEscalation(
   prompt: string,
   includeLatestScreenshot: boolean,
 ): Promise<GeminiPrepareResult> {
-  const response = await fetch("/api/gemini/prepare", {
+  const response = await fetch(apiUrl("/api/gemini/prepare"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -259,7 +266,7 @@ export async function sendGeminiEscalation(params: {
   attachImage: boolean;
   imageExplicitlyApproved: boolean;
 }): Promise<GeminiSendResult> {
-  const response = await fetch("/api/gemini/send", {
+  const response = await fetch(apiUrl("/api/gemini/send"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({

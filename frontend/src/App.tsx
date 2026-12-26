@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import {
+  apiUrl,
   deleteConversation,
   fetchConversation,
   fetchConversations,
@@ -52,6 +53,7 @@ export function App() {
   const [watchBusy, setWatchBusy] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
+  const [ollamaDesktopNotice, setOllamaDesktopNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -96,7 +98,18 @@ export function App() {
   }, [refreshHealth, refreshConversations]);
 
   useEffect(() => {
-    const source = new EventSource("/api/watch/events");
+    const bridge = window.wingmanDesktop;
+    if (!bridge) return;
+    void bridge.checkOllama().then((res) => {
+      setOllamaDesktopNotice(res.running ? null : res.message);
+    });
+    return bridge.onOllamaStatus((res) => {
+      setOllamaDesktopNotice(res.running ? null : res.message);
+    });
+  }, []);
+
+  useEffect(() => {
+    const source = new EventSource(apiUrl("/api/watch/events"));
 
     const onStatus = (event: MessageEvent<string>) => {
       try {
@@ -362,14 +375,26 @@ export function App() {
           onAskGemini={() => setApprovalOpen(true)}
         />
 
-        {!healthLoading && health && !health.ok && health.error && (
+        {((!healthLoading && health && !health.ok && health.error) ||
+          ollamaDesktopNotice) && (
           <div className="health-banner" role="alert">
             <AlertTriangle size={16} className="health-banner-icon" />
-            <span className="health-banner-text">{health.error}</span>
+            <span className="health-banner-text">
+              {health && !health.ok && health.error
+                ? health.error
+                : ollamaDesktopNotice}
+            </span>
             <button
               type="button"
               className="btn-retry"
-              onClick={() => void refreshHealth()}
+              onClick={() => {
+                void refreshHealth();
+                if (window.wingmanDesktop) {
+                  void window.wingmanDesktop.checkOllama().then((res) => {
+                    setOllamaDesktopNotice(res.running ? null : res.message);
+                  });
+                }
+              }}
             >
               <RefreshCw size={13} />
               <span>Retry</span>
