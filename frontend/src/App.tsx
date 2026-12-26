@@ -5,17 +5,39 @@ import {
   fetchConversation,
   fetchConversations,
   fetchHealth,
+  fetchWatchStatus,
+  resumeWatch,
+  startWatch,
+  stopWatch,
   streamChat,
 } from "./api";
+import { ApprovalModal } from "./components/ApprovalModal";
 import { ChatWindow } from "./components/ChatWindow";
 import { MemoryEditorModal } from "./components/MemoryEditorModal";
 import { MemorySidebar } from "./components/MemorySidebar";
+import { WatchModeBar } from "./components/WatchModeBar";
 import type {
   ChatMessage,
   ConversationSummary,
+  GeminiSendResult,
   HealthStatus,
   MemoryName,
+  WatchStatus,
 } from "./types";
+
+const INITIAL_WATCH_STATUS: WatchStatus = {
+  state: "stopped",
+  region: null,
+  interval_seconds: 15,
+  idle_timeout_seconds: 300,
+  last_capture_at: null,
+  last_hash: null,
+  unchanged_seconds: 0,
+  idle_prompted: false,
+  latest_observation: null,
+  has_frame: false,
+  error: null,
+};
 
 export function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -26,6 +48,10 @@ export function App() {
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editingMemory, setEditingMemory] = useState<MemoryName | null>(null);
+  const [watchStatus, setWatchStatus] = useState<WatchStatus>(INITIAL_WATCH_STATUS);
+  const [watchBusy, setWatchBusy] = useState(false);
+  const [watchError, setWatchError] = useState<string | null>(null);
+  const [approvalOpen, setApprovalOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -64,7 +90,74 @@ export function App() {
   useEffect(() => {
     void refreshHealth();
     void refreshConversations();
+    void fetchWatchStatus()
+      .then(setWatchStatus)
+      .catch(() => {});
   }, [refreshHealth, refreshConversations]);
+
+  useEffect(() => {
+    const source = new EventSource("/api/watch/events");
+
+    const onStatus = (event: MessageEvent<string>) => {
+      try {
+        const next = JSON.parse(event.data) as WatchStatus;
+        setWatchStatus(next);
+      } catch {
+        // ignore malformed event
+      }
+    };
+
+    const onObservation = (event: MessageEvent<string>) => {
+      try {
+        const payload = JSON.parse(event.data) as { status?: WatchStatus };
+        if (payload.status) setWatchStatus(payload.status);
+      } catch {
+        // ignore
+      }
+    };
+
+    const onIdleCheckin = (event: MessageEvent<string>) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          message?: string;
+          status?: WatchStatus;
+        };
+        if (payload.status) setWatchStatus(payload.status);
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content:
+              `${payload.message ?? "Are you still there?"} Watch Mode has been paused after 5 minutes without screen changes. Click **Resume** in the Watch Mode bar to continue.`,
+          },
+        ]);
+      } catch {
+        // ignore
+      }
+    };
+
+    const onWatchError = (event: MessageEvent<string>) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          message?: string;
+          status?: WatchStatus;
+        };
+        if (payload.status) setWatchStatus(payload.status);
+        if (payload.message) setWatchError(payload.message);
+      } catch {
+        // ignore
+      }
+    };
+
+    source.addEventListener("status", onStatus as EventListener);
+    source.addEventListener("observation", onObservation as EventListener);
+    source.addEventListener("idle_checkin", onIdleCheckin as EventListener);
+    source.addEventListener("error", onWatchError as EventListener);
+
+    return () => {
+      source.close();
+    };
+  }, []);
 
   const handleNewChat = () => {
     abortRef.current?.abort();
@@ -105,6 +198,59 @@ export function App() {
     abortRef.current = null;
     setStreaming(false);
   };
+
+  const handleWatchStart = async (region: string) => {
+    setWatchBusy(true);
+    setWatchError(null);
+    try {
+      const next = await startWatch(region);
+      setWatchStatus(next);
+    } catch (err) {
+      setWatchError(err instanceof Error ? err.message : "Failed to start Watch Mode.");
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+
+  const handleWatchStop = async () => {
+    setWatchBusy(true);
+    setWatchError(null);
+    try {
+      const next = await stopWatch();
+      setWatchStatus(next);
+    } catch (err) {
+      setWatchError(err instanceof Error ? err.message : "Failed to stop Watch Mode.");
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+
+  const handleWatchResume = async () => {
+    setWatchBusy(true);
+    setWatchError(null);
+    try {
+      const next = await resumeWatch();
+      setWatchStatus(next);
+    } catch (err) {
+      setWatchError(err instanceof Error ? err.message : "Failed to resume Watch Mode.");
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+
+  const handleGeminiComplete = (sentPrompt: string, result: GeminiSendResult) => {
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: sentPrompt },
+      {
+        role: "assistant",
+        content: `**[Gemini · ${result.model}${result.image_sent ? " · with screenshot" : ""}]**\n\n${result.response}`,
+      },
+    ]);
+  };
+
+  const lastUserMessage =
+    [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
 
   const handleSend = async (text: string) => {
     setError(null);
@@ -206,6 +352,16 @@ export function App() {
       />
 
       <main className="main-pane">
+        <WatchModeBar
+          status={watchStatus}
+          busy={watchBusy}
+          error={watchError}
+          onStart={(region) => void handleWatchStart(region)}
+          onStop={() => void handleWatchStop()}
+          onResume={() => void handleWatchResume()}
+          onAskGemini={() => setApprovalOpen(true)}
+        />
+
         {!healthLoading && health && !health.ok && health.error && (
           <div className="health-banner" role="alert">
             <AlertTriangle size={16} className="health-banner-icon" />
@@ -234,6 +390,14 @@ export function App() {
       <MemoryEditorModal
         memoryName={editingMemory}
         onClose={() => setEditingMemory(null)}
+      />
+
+      <ApprovalModal
+        open={approvalOpen}
+        initialPrompt={lastUserMessage}
+        hasWatchFrame={watchStatus.has_frame}
+        onClose={() => setApprovalOpen(false)}
+        onComplete={handleGeminiComplete}
       />
     </div>
   );
