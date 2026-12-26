@@ -30,9 +30,26 @@ class Settings(BaseSettings):
     def conversations_dir(self) -> Path:
         return self.data_dir / "conversations"
 
+    @property
+    def backups_dir(self) -> Path:
+        return self.data_dir / "backups"
+
+    @property
+    def memory_file(self) -> Path:
+        return self.data_dir / "memory.md"
+
+    @property
+    def style_profile_file(self) -> Path:
+        return self.data_dir / "style_profile.md"
+
+    @property
+    def vector_db_path(self) -> Path:
+        return self.data_dir / "wingman.db"
+
     def ensure_data_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.conversations_dir.mkdir(parents=True, exist_ok=True)
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
 
 
 settings = Settings()
