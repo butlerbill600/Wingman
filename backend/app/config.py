@@ -1,0 +1,38 @@
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    ollama_base_url: str = "http://localhost:11434"
+    local_chat_model: str = "gemma4:12b-mlx"
+    local_embed_model: str = "nomic-embed-text"
+
+    watch_interval_seconds: int = 15
+    watch_idle_timeout_seconds: int = 300
+    memory_update_every_n_messages: int = 6
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_max_output_tokens: int = 1024
+
+    data_dir: Path = PROJECT_ROOT / "data"
+
+    @property
+    def conversations_dir(self) -> Path:
+        return self.data_dir / "conversations"
+
+    def ensure_data_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.conversations_dir.mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings()
