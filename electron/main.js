@@ -7,7 +7,7 @@ const {
   shell,
 } = require("electron");
 const { autoUpdater } = require("electron-updater");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -22,41 +22,180 @@ const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 
 let mainWindow = null;
 let backendProcess = null;
+let managedBackendSpawned = false;
 let ollamaProcess = null;
 let managedOllamaSpawned = false;
 let isQuitting = false;
+let backendLogStream = null;
 
 function getProjectRoot() {
   return path.resolve(__dirname, "..");
 }
 
-function resolveBackendPaths() {
-  const projectRoot = getProjectRoot();
-  const devBackendDir = path.join(projectRoot, "backend");
-  const devUvicorn = path.join(devBackendDir, ".venv", "bin", "uvicorn");
+function getBackendLogPath() {
+  return path.join(app.getPath("userData"), "backend.log");
+}
 
-  if (!app.isPackaged) {
-    return { backendDir: devBackendDir, uvicornBin: devUvicorn };
+function logBackend(message) {
+  const line = `[${new Date().toISOString()}] ${message}\n`;
+  process.stdout.write(`[backend] ${message}\n`);
+  try {
+    if (!backendLogStream) {
+      const logPath = getBackendLogPath();
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      backendLogStream = fs.createWriteStream(logPath, { flags: "a" });
+    }
+    backendLogStream.write(line);
+  } catch {
+    // ignore logging errors
+  }
+}
+
+function getAugmentedPath() {
+  const basePath = process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin";
+  return `/opt/homebrew/bin:/usr/local/bin:${basePath}`;
+}
+
+function resolveExecutable(names, extraDirs = []) {
+  for (const dir of extraDirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  const pathDirs = getAugmentedPath().split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveBackendDir() {
+  if (process.env.WINGMAN_BACKEND_DIR && fs.existsSync(process.env.WINGMAN_BACKEND_DIR)) {
+    return process.env.WINGMAN_BACKEND_DIR;
   }
 
-  const candidates = [
-    process.env.WINGMAN_BACKEND_DIR,
-    path.join(process.resourcesPath, "backend"),
-    path.resolve(process.resourcesPath, "..", "..", "..", "..", "backend"),
-    devBackendDir,
-  ].filter(Boolean);
-
-  for (const dir of candidates) {
-    const uvicornBin = path.join(dir, ".venv", "bin", "uvicorn");
-    if (fs.existsSync(uvicornBin)) {
-      return { backendDir: dir, uvicornBin };
+  if (app.isPackaged) {
+    const packagedBackendDir = path.join(process.resourcesPath, "backend");
+    if (fs.existsSync(packagedBackendDir)) {
+      return packagedBackendDir;
     }
   }
 
-  return {
-    backendDir: path.join(process.resourcesPath, "backend"),
-    uvicornBin: path.join(process.resourcesPath, "backend", ".venv", "bin", "uvicorn"),
-  };
+  return path.join(getProjectRoot(), "backend");
+}
+
+function pythonHasUvicorn(pythonBin) {
+  if (!pythonBin || !fs.existsSync(pythonBin)) {
+    return false;
+  }
+  const check = spawnSync(pythonBin, ["-c", "import uvicorn, fastapi"], {
+    stdio: "ignore",
+    timeout: 5000,
+  });
+  return check.status === 0;
+}
+
+function runCommandLogged(bin, args, cwd) {
+  return new Promise((resolve) => {
+    logBackend(`Running: ${bin} ${args.join(" ")} (cwd=${cwd})`);
+    const proc = spawn(bin, args, {
+      cwd,
+      env: { ...process.env, PATH: getAugmentedPath() },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    proc.stdout.on("data", (d) => logBackend(d.toString().trimEnd()));
+    proc.stderr.on("data", (d) => logBackend(d.toString().trimEnd()));
+    proc.on("error", (err) => {
+      logBackend(`Command error: ${err.message}`);
+      resolve(false);
+    });
+    proc.on("exit", (code) => {
+      resolve(code === 0);
+    });
+  });
+}
+
+async function resolveBackendPython(backendDir) {
+  const localVenvPython = path.join(backendDir, ".venv", "bin", "python");
+  if (pythonHasUvicorn(localVenvPython)) {
+    return localVenvPython;
+  }
+
+  const userVenvDir = path.join(app.getPath("userData"), "backend-venv");
+  const userVenvPython = path.join(userVenvDir, "bin", "python");
+  if (pythonHasUvicorn(userVenvPython)) {
+    return userVenvPython;
+  }
+
+  const systemCandidates = [
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    resolveExecutable(["python3"]),
+  ].filter(Boolean);
+
+  for (const candidate of systemCandidates) {
+    if (pythonHasUvicorn(candidate)) {
+      return candidate;
+    }
+  }
+
+  // Bootstrap a persistent venv in userData when packaged (or when system python lacks deps)
+  const reqFile = path.join(backendDir, "requirements.txt");
+  if (!fs.existsSync(reqFile)) {
+    logBackend(`requirements.txt not found at ${reqFile}`);
+    return null;
+  }
+
+  const uvBin = resolveExecutable(["uv"], ["/opt/homebrew/bin", "/usr/local/bin"]);
+  if (uvBin) {
+    logBackend(`Bootstrapping backend venv with uv at ${userVenvDir}...`);
+    const venvOk = await runCommandLogged(
+      uvBin,
+      ["venv", "--python", "3.12", userVenvDir],
+      backendDir,
+    );
+    if (venvOk) {
+      const pipOk = await runCommandLogged(
+        uvBin,
+        ["pip", "install", "--python", userVenvPython, "-r", reqFile],
+        backendDir,
+      );
+      if (pipOk && pythonHasUvicorn(userVenvPython)) {
+        return userVenvPython;
+      }
+    }
+  }
+
+  const basePython = systemCandidates.find((p) => fs.existsSync(p));
+  if (!basePython) {
+    logBackend("No python3 binary found in /opt/homebrew/bin, /usr/local/bin, or PATH.");
+    return null;
+  }
+
+  logBackend(`Bootstrapping backend venv with ${basePython} at ${userVenvDir}...`);
+  const created = await runCommandLogged(basePython, ["-m", "venv", userVenvDir], backendDir);
+  if (!created || !fs.existsSync(userVenvPython)) {
+    return null;
+  }
+
+  const installed = await runCommandLogged(
+    userVenvPython,
+    ["-m", "pip", "install", "-r", reqFile],
+    backendDir,
+  );
+  if (installed && pythonHasUvicorn(userVenvPython)) {
+    return userVenvPython;
+  }
+
+  return null;
 }
 
 function resolveOllamaBinary() {
@@ -215,47 +354,76 @@ async function ensureOllamaRunning() {
   return checkOllamaRunning();
 }
 
-function startBackend() {
-  const { backendDir, uvicornBin } = resolveBackendPaths();
-  if (!fs.existsSync(uvicornBin)) {
-    console.error(`Wingman backend uvicorn not found at ${uvicornBin}`);
+async function startBackend() {
+  const backendDir = resolveBackendDir();
+  const pythonBin = await resolveBackendPython(backendDir);
+
+  if (!pythonBin) {
+    logBackend(
+      `Unable to find or bootstrap Python with uvicorn/fastapi (backendDir=${backendDir}).`,
+    );
     return null;
   }
 
-  const child = spawn(
-    uvicornBin,
-    [
-      "app.main:app",
-      "--app-dir",
-      backendDir,
-      "--host",
-      BACKEND_HOST,
-      "--port",
-      String(BACKEND_PORT),
-    ],
-    {
-      cwd: backendDir,
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
+  const dataDir =
+    process.env.DATA_DIR ||
+    (app.isPackaged
+      ? path.join(app.getPath("userData"), "data")
+      : path.join(getProjectRoot(), "data"));
+
+  const args = [
+    "-m",
+    "uvicorn",
+    "app.main:app",
+    "--app-dir",
+    backendDir,
+    "--host",
+    BACKEND_HOST,
+    "--port",
+    String(BACKEND_PORT),
+  ];
+
+  logBackend(
+    `Spawning FastAPI backend: bin=${pythonBin} args=${JSON.stringify(args)} cwd=${backendDir} DATA_DIR=${dataDir}`,
   );
 
+  const child = spawn(pythonBin, args, {
+    cwd: backendDir,
+    env: {
+      ...process.env,
+      PATH: getAugmentedPath(),
+      PYTHONUNBUFFERED: "1",
+      DATA_DIR: dataDir,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
   child.stdout.on("data", (data) => {
-    process.stdout.write(`[backend] ${data}`);
+    logBackend(data.toString().trimEnd());
   });
   child.stderr.on("data", (data) => {
-    process.stderr.write(`[backend] ${data}`);
+    logBackend(data.toString().trimEnd());
+  });
+  child.on("error", (err) => {
+    logBackend(`Backend spawn error: ${err.message}`);
+    if (backendProcess === child) {
+      backendProcess = null;
+      managedBackendSpawned = false;
+    }
   });
   child.on("exit", (code, signal) => {
     if (!isQuitting) {
-      console.warn(
-        `Backend process exited unexpectedly (code=${code}, signal=${signal})`,
-      );
+      logBackend(`Backend exited unexpectedly (code=${code}, signal=${signal})`);
+    } else {
+      logBackend(`Backend stopped (code=${code}, signal=${signal})`);
     }
-    backendProcess = null;
+    if (backendProcess === child) {
+      backendProcess = null;
+    }
   });
 
   backendProcess = child;
+  managedBackendSpawned = true;
   return child;
 }
 
@@ -287,10 +455,14 @@ function terminateChild(getChild, clearChild) {
 }
 
 function stopBackend() {
+  if (!managedBackendSpawned) {
+    return Promise.resolve();
+  }
   return terminateChild(
     () => backendProcess,
     () => {
       backendProcess = null;
+      managedBackendSpawned = false;
     },
   );
 }
@@ -426,16 +598,17 @@ app.whenReady().then(async () => {
   }
 
   let backendReady = false;
-  let managedBackendSpawned = false;
 
   const backendStartup = (async () => {
     try {
-      await httpGetJson(`${BACKEND_URL}/api/health`, 1000);
+      await httpGetJson(`${BACKEND_URL}/api/health`, 1500);
       backendReady = true;
+      logBackend(`FastAPI backend already running at ${BACKEND_URL}`);
     } catch {
-      const child = startBackend();
-      managedBackendSpawned = Boolean(child);
-      backendReady = await waitForUrl(`${BACKEND_URL}/api/health`, 15000);
+      const child = await startBackend();
+      if (child) {
+        backendReady = await waitForUrl(`${BACKEND_URL}/api/health`, 15000, 300);
+      }
     }
   })();
 
@@ -449,13 +622,14 @@ app.whenReady().then(async () => {
 
   if (IS_SMOKE_TEST) {
     isQuitting = true;
+    const spawnedBackend = managedBackendSpawned;
     const spawnedOllama = managedOllamaSpawned;
     await Promise.all([stopBackend(), stopManagedOllama()]);
     console.log(
       JSON.stringify({
         smoke_test: "ok",
         backend_port: BACKEND_PORT,
-        managed_backend_spawned: managedBackendSpawned,
+        managed_backend_spawned: spawnedBackend,
         backend_ready: backendReady,
         backend_stopped: backendProcess === null,
         managed_ollama_spawned: spawnedOllama,
@@ -476,7 +650,8 @@ app.on("activate", async () => {
 
 app.on("before-quit", async (event) => {
   const hasManagedChildren =
-    Boolean(backendProcess) || (managedOllamaSpawned && Boolean(ollamaProcess));
+    (managedBackendSpawned && Boolean(backendProcess)) ||
+    (managedOllamaSpawned && Boolean(ollamaProcess));
   if (hasManagedChildren && !isQuitting) {
     event.preventDefault();
     isQuitting = true;
@@ -493,9 +668,10 @@ app.on("will-quit", () => {
     ollamaProcess = null;
     managedOllamaSpawned = false;
   }
-  if (backendProcess && !backendProcess.killed) {
+  if (managedBackendSpawned && backendProcess && !backendProcess.killed) {
     backendProcess.kill("SIGTERM");
     backendProcess = null;
+    managedBackendSpawned = false;
   }
 });
 
