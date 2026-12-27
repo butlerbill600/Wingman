@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
 import {
   apiUrl,
   deleteConversation,
@@ -7,6 +7,7 @@ import {
   fetchConversations,
   fetchHealth,
   fetchWatchStatus,
+  pullOllamaModel,
   resumeWatch,
   startWatch,
   stopWatch,
@@ -23,6 +24,7 @@ import type {
   GeminiSendResult,
   HealthStatus,
   MemoryName,
+  OllamaPullProgress,
   WatchStatus,
 } from "./types";
 
@@ -54,8 +56,12 @@ export function App() {
   const [watchError, setWatchError] = useState<string | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [ollamaDesktopNotice, setOllamaDesktopNotice] = useState<string | null>(null);
+  const [pullingModel, setPullingModel] = useState(false);
+  const [pullProgress, setPullProgress] = useState<OllamaPullProgress | null>(null);
+  const [pullError, setPullError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const pullAbortRef = useRef<AbortController | null>(null);
 
   const refreshHealth = useCallback(async () => {
     setHealthLoading(true);
@@ -262,6 +268,61 @@ export function App() {
     ]);
   };
 
+  const handleDownloadModel = async () => {
+    if (!health?.model || pullingModel) return;
+    setPullingModel(true);
+    setPullError(null);
+    setPullProgress({
+      model: health.model,
+      status: "Starting download…",
+      completed: 0,
+      total: 0,
+      percent: null,
+    });
+
+    const controller = new AbortController();
+    pullAbortRef.current = controller;
+    let errored = false;
+
+    try {
+      await pullOllamaModel(
+        { model: health.model, signal: controller.signal },
+        {
+          onProgress: (progress) => {
+            setPullProgress(progress);
+          },
+          onDone: () => {
+            setPullProgress(null);
+            setPullError(null);
+          },
+          onError: (message) => {
+            errored = true;
+            setPullError(message);
+          },
+        },
+      );
+      if (!errored) {
+        await refreshHealth();
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setPullProgress(null);
+      } else {
+        setPullError(err instanceof Error ? err.message : "Model download failed.");
+      }
+    } finally {
+      pullAbortRef.current = null;
+      setPullingModel(false);
+    }
+  };
+
+  const handleCancelDownload = () => {
+    pullAbortRef.current?.abort();
+    pullAbortRef.current = null;
+    setPullingModel(false);
+    setPullProgress(null);
+  };
+
   const lastUserMessage =
     [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
 
@@ -353,6 +414,14 @@ export function App() {
 
   const isElectron = Boolean(window.wingmanDesktop?.isElectron);
 
+  const modelMissing = Boolean(
+    !healthLoading && health && health.ollama_reachable && !health.model_available,
+  );
+  const showOfflineBanner = Boolean(
+    (!healthLoading && health && !health.ollama_reachable && health.error) ||
+      (!healthLoading && !health && ollamaDesktopNotice),
+  );
+
   return (
     <div className={`app-shell ${isElectron ? "app-shell--electron" : ""}`}>
       <MemorySidebar
@@ -377,14 +446,11 @@ export function App() {
           onAskGemini={() => setApprovalOpen(true)}
         />
 
-        {((!healthLoading && health && !health.ok && health.error) ||
-          ollamaDesktopNotice) && (
+        {showOfflineBanner && (
           <div className="health-banner" role="alert">
             <AlertTriangle size={16} className="health-banner-icon" />
             <span className="health-banner-text">
-              {health && !health.ok && health.error
-                ? health.error
-                : ollamaDesktopNotice}
+              {health?.error || ollamaDesktopNotice}
             </span>
             <button
               type="button"
@@ -401,6 +467,72 @@ export function App() {
               <RefreshCw size={13} />
               <span>Retry</span>
             </button>
+          </div>
+        )}
+
+        {modelMissing && health && (
+          <div className="model-setup-banner" role="status">
+            <div className="model-setup-top">
+              <div className="model-setup-info">
+                <div className="model-setup-title">
+                  Model <code>{health.model}</code> is not installed locally
+                </div>
+                <div className="model-setup-subtitle">
+                  {pullError ? (
+                    <span className="model-setup-error">{pullError}</span>
+                  ) : pullingModel && pullProgress ? (
+                    <span>
+                      {pullProgress.percent !== null
+                        ? `Downloading ${health.model}… ${Math.round(pullProgress.percent)}%`
+                        : `${pullProgress.status}…`}
+                    </span>
+                  ) : (
+                    <span>
+                      Download it from Ollama to start chatting privately on your Mac.
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="model-setup-actions">
+                {pullingModel ? (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleCancelDownload}
+                  >
+                    <X size={13} />
+                    <span>Cancel</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void handleDownloadModel()}
+                  >
+                    {pullError ? <RefreshCw size={13} /> : <Download size={13} />}
+                    <span>{pullError ? "Retry" : "Download Model"}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {pullingModel && (
+              <div className="model-progress-track" aria-label="Model download progress">
+                <div
+                  className={`model-progress-fill ${
+                    pullProgress?.percent === null || pullProgress?.percent === undefined
+                      ? "model-progress-fill--indeterminate"
+                      : ""
+                  }`}
+                  style={
+                    pullProgress?.percent !== null && pullProgress?.percent !== undefined
+                      ? { width: `${Math.min(100, Math.max(0, pullProgress.percent))}%` }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
           </div>
         )}
 

@@ -7,6 +7,7 @@ import type {
   HealthStatus,
   MemoryDocument,
   MemoryName,
+  OllamaPullCallbacks,
   RebuildIndexResult,
   SearchResult,
   StreamCallbacks,
@@ -280,4 +281,93 @@ export async function sendGeminiEscalation(params: {
     throw new Error(await extractError(response, "Gemini request failed"));
   }
   return (await response.json()) as GeminiSendResult;
+}
+
+export async function pullOllamaModel(
+  params: { model?: string; signal?: AbortSignal },
+  callbacks: OllamaPullCallbacks,
+): Promise<void> {
+  const response = await fetch(apiUrl("/api/ollama/pull"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: params.model ?? null }),
+    signal: params.signal,
+  });
+
+  if (!response.ok) {
+    callbacks.onError(await extractError(response, "Failed to start model download"));
+    return;
+  }
+
+  if (!response.body) {
+    callbacks.onError("Backend returned an empty streaming response.");
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const processEventBlock = (block: string) => {
+    let eventName = "message";
+    const dataLines: string[] = [];
+
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+
+    if (dataLines.length === 0) return;
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (eventName === "progress") {
+      callbacks.onProgress({
+        model: String(payload.model ?? ""),
+        status: String(payload.status ?? "downloading"),
+        completed: Number(payload.completed ?? 0),
+        total: Number(payload.total ?? 0),
+        percent: typeof payload.percent === "number" ? payload.percent : null,
+        digest: typeof payload.digest === "string" ? payload.digest : null,
+      });
+    } else if (eventName === "done") {
+      callbacks.onDone({
+        model: String(payload.model ?? ""),
+        status: String(payload.status ?? "success"),
+      });
+    } else if (eventName === "error") {
+      callbacks.onError(String(payload.message ?? "Model download failed."));
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    buffer = buffer.replace(/\r\n/g, "\n");
+
+    let sepIndex = buffer.indexOf("\n\n");
+    while (sepIndex !== -1) {
+      const block = buffer.slice(0, sepIndex).trim();
+      buffer = buffer.slice(sepIndex + 2);
+      if (block) {
+        processEventBlock(block);
+      }
+      sepIndex = buffer.indexOf("\n\n");
+    }
+  }
+
+  const remaining = buffer.trim();
+  if (remaining) {
+    processEventBlock(remaining);
+  }
 }

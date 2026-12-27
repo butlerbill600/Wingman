@@ -212,6 +212,74 @@ class OllamaClient:
             raise OllamaError(str(data["error"]))
         return ((data.get("message") or {}).get("content") or "").strip()
 
+    async def pull_model(
+        self,
+        model: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        target_model = (model or self.default_model).strip()
+        if not target_model:
+            raise OllamaError("Model name cannot be empty.")
+
+        timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/api/pull",
+                    json={"name": target_model, "stream": True},
+                ) as response:
+                    if response.status_code >= 400:
+                        detail = ""
+                        try:
+                            body = await response.aread()
+                            parsed = json.loads(body.decode("utf-8"))
+                            detail = parsed.get("error", "")
+                        except (ValueError, UnicodeDecodeError):
+                            detail = ""
+                        raise OllamaError(
+                            detail or f"Ollama pull failed with HTTP {response.status_code}."
+                        )
+
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise OllamaError(f"Malformed pull status from Ollama: {exc}") from exc
+
+                        if chunk.get("error"):
+                            raise OllamaError(str(chunk["error"]))
+
+                        status = str(chunk.get("status") or "downloading")
+                        completed = int(chunk.get("completed") or 0)
+                        total = int(chunk.get("total") or 0)
+                        percent = (
+                            round((completed / total) * 100, 1)
+                            if total > 0
+                            else None
+                        )
+                        yield {
+                            "model": target_model,
+                            "status": status,
+                            "completed": completed,
+                            "total": total,
+                            "percent": percent,
+                            "digest": chunk.get("digest"),
+                            "done": status == "success",
+                        }
+        except httpx.ConnectError as exc:
+            raise OllamaError(
+                f"Cannot connect to Ollama at {self.base_url}. "
+                "Start Ollama and retry."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaError(
+                f"Timed out pulling '{target_model}' from Ollama. Check your network and retry."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise OllamaError(f"Ollama pull failed: {exc}") from exc
+
     async def embed_text(
         self,
         text: str,
@@ -296,3 +364,71 @@ class OllamaClient:
         if data.get("error"):
             raise OllamaError(str(data["error"]))
         return ((data.get("message") or {}).get("content") or "").strip()
+
+    async def pull_model(
+        self,
+        model: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        target_model = (model or self.default_model).strip()
+        if not target_model:
+            raise OllamaError("Model name cannot be empty.")
+
+        timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/api/pull",
+                    json={"name": target_model, "stream": True},
+                ) as response:
+                    if response.status_code >= 400:
+                        detail = ""
+                        try:
+                            body = await response.aread()
+                            parsed = json.loads(body.decode("utf-8"))
+                            detail = parsed.get("error", "")
+                        except (ValueError, UnicodeDecodeError):
+                            detail = ""
+                        raise OllamaError(
+                            detail or f"Ollama pull failed with HTTP {response.status_code}."
+                        )
+
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise OllamaError(f"Malformed pull status from Ollama: {exc}") from exc
+
+                        if chunk.get("error"):
+                            raise OllamaError(str(chunk["error"]))
+
+                        status = str(chunk.get("status") or "downloading")
+                        completed = int(chunk.get("completed") or 0)
+                        total = int(chunk.get("total") or 0)
+                        percent = (
+                            round((completed / total) * 100, 1)
+                            if total > 0
+                            else None
+                        )
+                        yield {
+                            "model": target_model,
+                            "status": status,
+                            "completed": completed,
+                            "total": total,
+                            "percent": percent,
+                            "digest": chunk.get("digest"),
+                            "done": status == "success",
+                        }
+        except httpx.ConnectError as exc:
+            raise OllamaError(
+                f"Cannot connect to Ollama at {self.base_url}. "
+                "Start Ollama and retry."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaError(
+                f"Timed out pulling '{target_model}' from Ollama. Check your network and retry."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise OllamaError(f"Ollama pull failed: {exc}") from exc

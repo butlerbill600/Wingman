@@ -112,6 +112,10 @@ class GeminiSendRequest(BaseModel):
     image_explicitly_approved: bool = False
 
 
+class OllamaPullRequest(BaseModel):
+    model: str | None = None
+
+
 def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -203,6 +207,42 @@ async def health() -> dict[str, Any]:
     status["gemini_configured"] = bool(settings.gemini_api_key.strip())
     status["gemini_model"] = settings.gemini_model
     return status
+
+
+@app.get("/api/ollama/models")
+async def ollama_models() -> dict[str, Any]:
+    return await ollama_client.check_health()
+
+
+@app.post("/api/ollama/pull")
+async def ollama_pull(
+    request: Request,
+    payload: OllamaPullRequest | None = None,
+) -> StreamingResponse:
+    target_model = (payload.model if payload and payload.model else settings.local_chat_model).strip()
+
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            async for progress in ollama_client.pull_model(target_model):
+                if await request.is_disconnected():
+                    break
+                if progress.get("done"):
+                    yield _sse_event("done", {"model": target_model, "status": "success"})
+                    return
+                yield _sse_event("progress", progress)
+            yield _sse_event("done", {"model": target_model, "status": "success"})
+        except OllamaError as exc:
+            yield _sse_event("error", {"message": str(exc)})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/watch/status")

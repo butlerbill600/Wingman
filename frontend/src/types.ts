@@ -96,6 +96,21 @@ export interface GeminiSendResult {
   image_sent: boolean;
 }
 
+export interface OllamaPullProgress {
+  model: string;
+  status: string;
+  completed: number;
+  total: number;
+  percent: number | null;
+  digest?: string | null;
+}
+
+export interface OllamaPullCallbacks {
+  onProgress: (progress: OllamaPullProgress) => void;
+  onDone: (data: { model: string; status: string }) => void;
+  onError: (message: string) => void;
+}
+
 export interface StreamCallbacks {
   onMeta: (data: { conversation_id: string; model: string }) => void;
   onDelta: (content: string) => void;
