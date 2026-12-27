@@ -106,7 +106,7 @@ class OllamaClient:
 
     async def stream_chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         model: str | None = None,
     ) -> AsyncIterator[str]:
         target_model = model or self.default_model
