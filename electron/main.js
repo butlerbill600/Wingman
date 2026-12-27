@@ -1,4 +1,12 @@
-const { app, BrowserWindow, ipcMain, nativeImage } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeImage,
+  shell,
+} = require("electron");
+const { autoUpdater } = require("electron-updater");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -8,6 +16,7 @@ const BACKEND_HOST = "127.0.0.1";
 const BACKEND_PORT = Number(process.env.WINGMAN_BACKEND_PORT || 8000);
 const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
 const OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags";
+const RELEASES_LATEST_URL = "https://github.com/butlerbill600/Wingman/releases/latest";
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 
 let mainWindow = null;
@@ -349,6 +358,53 @@ async function createMainWindow(initialOllamaStatus = null) {
   });
 }
 
+function setupAutoUpdater() {
+  if (!app.isPackaged || IS_SMOKE_TEST) {
+    return;
+  }
+
+  try {
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = false;
+
+    autoUpdater.on("update-available", async (info) => {
+      try {
+        const versionLabel = info && info.version ? `v${info.version}` : "a new version";
+        const options = {
+          type: "info",
+          title: "Update Available",
+          message: `Wingman ${versionLabel} is available`,
+          detail:
+            "A newer release is available on GitHub. Download the latest DMG to update.",
+          buttons: ["Download Update", "Later"],
+          defaultId: 0,
+          cancelId: 1,
+        };
+        const result =
+          mainWindow && !mainWindow.isDestroyed()
+            ? await dialog.showMessageBox(mainWindow, options)
+            : await dialog.showMessageBox(options);
+
+        if (result.response === 0) {
+          await shell.openExternal(RELEASES_LATEST_URL);
+        }
+      } catch (err) {
+        console.warn("[updater] Failed to display update dialog:", err?.message || err);
+      }
+    });
+
+    autoUpdater.on("error", (err) => {
+      console.warn("[updater] Update check error (ignored):", err?.message || err);
+    });
+
+    autoUpdater.checkForUpdates().catch((err) => {
+      console.warn("[updater] checkForUpdates failed (ignored):", err?.message || err);
+    });
+  } catch (err) {
+    console.warn("[updater] Failed to initialize autoUpdater:", err?.message || err);
+  }
+}
+
 ipcMain.handle("wingman:check-ollama", async () => {
   return checkOllamaRunning();
 });
@@ -379,6 +435,7 @@ app.whenReady().then(async () => {
   ]);
 
   await createMainWindow(ollamaStatus);
+  setupAutoUpdater();
 
   if (IS_SMOKE_TEST) {
     isQuitting = true;

@@ -9,7 +9,9 @@
     "build:frontend": "npm --prefix frontend run build",
     "electron:start": "npm run build:frontend && env -u ELECTRON_RUN_AS_NODE electron .",
     "electron:dev": "concurrently -k \"npm run dev:frontend\" \"wait-on http://127.0.0.1:5173 && env -u ELECTRON_RUN_AS_NODE WINGMAN_DEV_URL=http://localhost:5173 electron .\"",
-    "dist:mac": "npm run build:frontend && electron-builder --mac"
+    "dist:mac": "npm run build:frontend && electron-builder --mac",
+    "reinstall:mac": "pkill -f Wingman || true && npm run dist:mac && rm -rf /Applications/Wingman.app && cp -R release/mac-arm64/Wingman.app /Applications/Wingman.app && open /Applications/Wingman.app",
+    "release:mac": "npm run build:frontend && electron-builder --mac -p always"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
@@ -48,9 +50,20 @@
       "category": "public.app-category.developer-tools",
       "target": [
         "dmg",
+        "zip",
         "dir"
       ],
       "hardenedRuntime": false
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "butlerbill600",
+        "repo": "Wingman"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }
