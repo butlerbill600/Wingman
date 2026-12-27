@@ -1,6 +1,6 @@
 {
   "name": "wingman-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Wingman — Privacy-first local AI assistant and coding companion",
   "main": "electron/main.js",
