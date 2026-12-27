@@ -15,7 +15,8 @@ const path = require("node:path");
 const BACKEND_HOST = "127.0.0.1";
 const BACKEND_PORT = Number(process.env.WINGMAN_BACKEND_PORT || 8000);
 const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
-const OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags";
+const OLLAMA_VERSION_URL = "http://127.0.0.1:11434/api/version";
+const OLLAMA_APP_PATH = "/Applications/Ollama.app";
 const RELEASES_LATEST_URL = "https://github.com/butlerbill600/Wingman/releases/latest";
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 
@@ -63,7 +64,6 @@ function resolveOllamaBinary() {
     process.env.WINGMAN_OLLAMA_BIN,
     "/opt/homebrew/bin/ollama",
     "/usr/local/bin/ollama",
-    "/Applications/Ollama.app/Contents/Resources/ollama",
   ].filter(Boolean);
 
   for (const candidate of candidates) {
@@ -111,7 +111,7 @@ function httpGetJson(url, timeoutMs = 2000) {
 
 async function checkOllamaRunning() {
   try {
-    await httpGetJson(OLLAMA_TAGS_URL, 2000);
+    await httpGetJson(OLLAMA_VERSION_URL, 1500);
     return {
       running: true,
       message: null,
@@ -125,14 +125,14 @@ async function checkOllamaRunning() {
   }
 }
 
-async function waitForUrl(url, timeoutMs = 15000) {
+async function waitForUrl(url, timeoutMs = 15000, pollIntervalMs = 250) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       await httpGetJson(url, 1500);
       return true;
     } catch {
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
   }
   return false;
@@ -140,65 +140,75 @@ async function waitForUrl(url, timeoutMs = 15000) {
 
 function startOllama() {
   const ollamaBin = resolveOllamaBinary();
-  if (!ollamaBin) {
-    console.warn("Ollama binary not found in standard macOS paths.");
-    return null;
+  if (ollamaBin) {
+    const basePath = process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin";
+    const augmentedPath = `/opt/homebrew/bin:/usr/local/bin:${basePath}`;
+
+    try {
+      const child = spawn(ollamaBin, ["serve"], {
+        env: { ...process.env, PATH: augmentedPath },
+        stdio: "ignore",
+      });
+
+      child.on("error", (err) => {
+        console.warn(`[ollama] Failed to start ollama serve: ${err.message}`);
+        if (ollamaProcess === child) {
+          ollamaProcess = null;
+          managedOllamaSpawned = false;
+        }
+      });
+      child.on("exit", (code, signal) => {
+        if (!isQuitting) {
+          console.warn(
+            `[ollama] Managed ollama serve exited (code=${code}, signal=${signal})`,
+          );
+        }
+        if (ollamaProcess === child) {
+          ollamaProcess = null;
+        }
+      });
+
+      ollamaProcess = child;
+      managedOllamaSpawned = true;
+      return true;
+    } catch (err) {
+      console.warn(`[ollama] Unable to spawn ollama serve: ${err.message}`);
+      return false;
+    }
   }
 
-  const basePath = process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin";
-  const augmentedPath = `/opt/homebrew/bin:/usr/local/bin:${basePath}`;
-
-  try {
-    const child = spawn(ollamaBin, ["serve"], {
-      env: { ...process.env, PATH: augmentedPath },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    child.stdout.on("data", (data) => {
-      process.stdout.write(`[ollama] ${data}`);
-    });
-    child.stderr.on("data", (data) => {
-      process.stderr.write(`[ollama] ${data}`);
-    });
-    child.on("error", (err) => {
-      console.warn(`Failed to start ollama serve: ${err.message}`);
-      if (ollamaProcess === child) {
-        ollamaProcess = null;
-        managedOllamaSpawned = false;
-      }
-    });
-    child.on("exit", (code, signal) => {
-      if (!isQuitting) {
-        console.warn(
-          `Managed ollama serve exited (code=${code}, signal=${signal})`,
-        );
-      }
-      if (ollamaProcess === child) {
-        ollamaProcess = null;
-      }
-    });
-
-    ollamaProcess = child;
-    managedOllamaSpawned = true;
-    return child;
-  } catch (err) {
-    console.warn(`Unable to spawn ollama serve: ${err.message}`);
-    return null;
+  if (process.platform === "darwin" && fs.existsSync(OLLAMA_APP_PATH)) {
+    try {
+      const launcher = spawn("open", ["-g", "-a", "Ollama"], {
+        stdio: "ignore",
+        detached: true,
+      });
+      launcher.unref();
+      return true;
+    } catch (err) {
+      console.warn(`[ollama] Unable to launch Ollama.app: ${err.message}`);
+      return false;
+    }
   }
+
+  console.warn(
+    "[ollama] Neither `ollama` CLI (/opt/homebrew/bin/ollama, /usr/local/bin/ollama, PATH) nor /Applications/Ollama.app was found. Wingman will display an offline notice.",
+  );
+  return false;
 }
 
-async function ensureOllamaStarted() {
+async function ensureOllamaRunning() {
   const initial = await checkOllamaRunning();
   if (initial.running) {
     return initial;
   }
 
-  const child = startOllama();
-  if (!child) {
+  const started = startOllama();
+  if (!started) {
     return initial;
   }
 
-  const ready = await waitForUrl(OLLAMA_TAGS_URL, 8000);
+  const ready = await waitForUrl(OLLAMA_VERSION_URL, 15000, 500);
   if (ready) {
     return { running: true, message: null };
   }
@@ -431,7 +441,7 @@ app.whenReady().then(async () => {
 
   const [_, ollamaStatus] = await Promise.all([
     backendStartup,
-    ensureOllamaStarted(),
+    ensureOllamaRunning(),
   ]);
 
   await createMainWindow(ollamaStatus);
@@ -474,6 +484,18 @@ app.on("before-quit", async (event) => {
     app.quit();
   } else {
     isQuitting = true;
+  }
+});
+
+app.on("will-quit", () => {
+  if (managedOllamaSpawned && ollamaProcess && !ollamaProcess.killed) {
+    ollamaProcess.kill("SIGTERM");
+    ollamaProcess = null;
+    managedOllamaSpawned = false;
+  }
+  if (backendProcess && !backendProcess.killed) {
+    backendProcess.kill("SIGTERM");
+    backendProcess = null;
   }
 });
 
