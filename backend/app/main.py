@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -34,8 +35,47 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Wingman, a concise, privacy-first local AI assistant and coding companion. "
-    "Provide clear explanations and well-formatted Markdown code blocks with language tags."
+    "Provide clear explanations and well-formatted Markdown code blocks with language tags. "
+    "When Watch Mode is active, you have live visibility into the user's screen through the "
+    "Watch Mode context and any attached screenshot frame."
 )
+
+
+def build_watch_context_section(
+    watch_status: dict[str, Any],
+    has_attached_image: bool,
+) -> str:
+    state = watch_status.get("state", "stopped")
+    if state == "watching":
+        lines = [
+            "## Active Screen Context (Watch Mode: ON)",
+            "You CAN see the user's screen right now via Watch Mode.",
+            "Answer questions like 'can you see my screen?' or 'what is on my screen?' "
+            "directly using the live screen context below (and the attached screenshot if present). "
+            "Do NOT claim you are a text-only AI unable to view the screen.",
+        ]
+        if has_attached_image:
+            lines.append("- **Live Screenshot:** Attached to the latest user message.")
+        if watch_status.get("last_capture_at"):
+            lines.append(f"- **Last Capture:** {watch_status['last_capture_at']}")
+        if watch_status.get("region"):
+            lines.append(f"- **Capture Region:** {watch_status['region']}")
+        observation = watch_status.get("latest_observation")
+        if observation:
+            lines.append(f"- **Latest Screen Observation:** {observation}")
+        else:
+            lines.append(
+                "- **Latest Screen Observation:** Watch Mode is active and waiting for the first frame summary."
+            )
+        return "\n".join(lines)
+
+    status_label = "paused" if state == "paused" else "off"
+    return (
+        f"## Screen Context (Watch Mode: {status_label.upper()})\n"
+        f"Watch Mode is currently {status_label}. You do NOT have access to the user's screen right now. "
+        "If the user asks what is on their screen, let them know Watch Mode is currently "
+        f"{status_label} and they can click {'Resume' if state == 'paused' else 'Start Watch'} in the top bar."
+    )
 
 
 class ChatMessage(BaseModel):
@@ -397,8 +437,14 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
     )
 
     if any(m["role"] == "system" for m in raw_messages):
-        model_messages = raw_messages
+        model_messages: list[dict[str, Any]] = [dict(m) for m in raw_messages]
     else:
+        watch_status_snapshot = screen_watcher.status()
+        watch_is_active = watch_status_snapshot.get("state") == "watching"
+        frame_bytes = (
+            screen_watcher.get_latest_frame_bytes() if watch_is_active else None
+        )
+
         system_prompt = await memory_manager.build_system_prompt(
             DEFAULT_SYSTEM_PROMPT,
             query_text=last_user_query,
@@ -406,7 +452,25 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
             embed_fn=ollama_client.embed_text,
             top_k=4,
         )
-        model_messages = [{"role": "system", "content": system_prompt}, *raw_messages]
+        watch_section = build_watch_context_section(
+            watch_status_snapshot,
+            has_attached_image=frame_bytes is not None,
+        )
+        full_system_prompt = f"{system_prompt}\n\n{watch_section}"
+
+        chat_turns: list[dict[str, Any]] = [dict(m) for m in raw_messages]
+        if frame_bytes is not None:
+            for idx in range(len(chat_turns) - 1, -1, -1):
+                if chat_turns[idx]["role"] == "user":
+                    chat_turns[idx]["images"] = [
+                        base64.b64encode(frame_bytes).decode("ascii")
+                    ]
+                    break
+
+        model_messages = [
+            {"role": "system", "content": full_system_prompt},
+            *chat_turns,
+        ]
 
     persisted_messages = [m for m in raw_messages if m["role"] in {"user", "assistant"}]
 
