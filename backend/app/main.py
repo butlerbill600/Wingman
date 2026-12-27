@@ -27,7 +27,7 @@ from .gemini_client import GeminiClient, GeminiError, GeminiRateLimitError
 from .memory_manager import MemoryManager, MemoryName
 from .ollama_client import OllamaClient, OllamaError
 from .privacy_gate import PrivacyGateError, redact_text
-from .screen_watcher import ScreenWatcher
+from .screen_watcher import ScreenWatcher, list_macos_displays
 from .style_analyzer import analyze_and_update_style
 from .vector_store import VectorStore
 
@@ -98,6 +98,7 @@ class MemoryExtractRequest(BaseModel):
 
 class WatchStartRequest(BaseModel):
     region: str | None = None
+    display_index: int | None = None
 
 
 class GeminiPrepareRequest(BaseModel):
@@ -250,10 +251,18 @@ async def watch_status() -> dict[str, Any]:
     return screen_watcher.status()
 
 
+@app.get("/api/watch/displays")
+async def watch_displays() -> dict[str, Any]:
+    return {"displays": await asyncio.to_thread(list_macos_displays)}
+
+
 @app.post("/api/watch/start")
 async def watch_start(payload: WatchStartRequest | None = None) -> dict[str, Any]:
     try:
-        return screen_watcher.start(payload.region if payload else None)
+        return screen_watcher.start(
+            region=payload.region if payload else None,
+            display_index=payload.display_index if payload else None,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

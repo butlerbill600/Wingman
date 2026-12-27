@@ -4,6 +4,7 @@ const {
   dialog,
   ipcMain,
   nativeImage,
+  screen,
   shell,
 } = require("electron");
 const { autoUpdater } = require("electron-updater");
@@ -587,8 +588,37 @@ function setupAutoUpdater() {
   }
 }
 
+function getAvailableDisplays() {
+  const primary = screen.getPrimaryDisplay();
+  const all = screen.getAllDisplays();
+  const ordered = [
+    ...all.filter((d) => d.id === primary.id),
+    ...all.filter((d) => d.id !== primary.id),
+  ];
+
+  return ordered.map((display, idx) => {
+    const isPrimary = display.id === primary.id;
+    const width = Math.round(display.size?.width || display.bounds?.width || 0);
+    const height = Math.round(display.size?.height || display.bounds?.height || 0);
+    const label = display.label ? display.label.trim() : "";
+    const baseName = label || `Display ${idx + 1}`;
+    return {
+      index: idx + 1,
+      id: String(display.id),
+      name: isPrimary ? `${baseName} (Primary)` : baseName,
+      width,
+      height,
+      primary: isPrimary,
+    };
+  });
+}
+
 ipcMain.handle("wingman:check-ollama", async () => {
   return checkOllamaRunning();
+});
+
+ipcMain.handle("wingman:get-displays", () => {
+  return getAvailableDisplays();
 });
 
 app.whenReady().then(async () => {
@@ -619,6 +649,15 @@ app.whenReady().then(async () => {
 
   await createMainWindow(ollamaStatus);
   setupAutoUpdater();
+
+  const notifyDisplaysChanged = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("wingman:displays-changed", getAvailableDisplays());
+    }
+  };
+  screen.on("display-added", notifyDisplaysChanged);
+  screen.on("display-removed", notifyDisplaysChanged);
+  screen.on("display-metrics-changed", notifyDisplaysChanged);
 
   if (IS_SMOKE_TEST) {
     isQuitting = true;

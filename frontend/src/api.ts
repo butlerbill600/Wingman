@@ -2,6 +2,7 @@ import type {
   ChatMessage,
   ConversationDetail,
   ConversationSummary,
+  DisplayInfo,
   GeminiPrepareResult,
   GeminiSendResult,
   HealthStatus,
@@ -207,6 +208,25 @@ export async function streamChat(
   }
 }
 
+export async function fetchDisplays(): Promise<DisplayInfo[]> {
+  if (typeof window !== "undefined" && window.wingmanDesktop?.getDisplays) {
+    try {
+      const list = await window.wingmanDesktop.getDisplays();
+      if (Array.isArray(list) && list.length > 0) {
+        return list;
+      }
+    } catch {
+      // fall through to backend endpoint
+    }
+  }
+  const response = await fetch(apiUrl("/api/watch/displays"));
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to load displays"));
+  }
+  const data = (await response.json()) as { displays: DisplayInfo[] };
+  return data.displays;
+}
+
 export async function fetchWatchStatus(): Promise<WatchStatus> {
   const response = await fetch(apiUrl("/api/watch/status"));
   if (!response.ok) {
@@ -215,11 +235,17 @@ export async function fetchWatchStatus(): Promise<WatchStatus> {
   return (await response.json()) as WatchStatus;
 }
 
-export async function startWatch(region?: string): Promise<WatchStatus> {
+export async function startWatch(
+  region?: string,
+  displayIndex?: number | null,
+): Promise<WatchStatus> {
   const response = await fetch(apiUrl("/api/watch/start"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ region: region?.trim() || null }),
+    body: JSON.stringify({
+      region: region?.trim() || null,
+      display_index: displayIndex ?? null,
+    }),
   });
   if (!response.ok) {
     throw new Error(await extractError(response, "Failed to start Watch Mode"));

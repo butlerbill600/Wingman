@@ -5,6 +5,7 @@ import {
   deleteConversation,
   fetchConversation,
   fetchConversations,
+  fetchDisplays,
   fetchHealth,
   fetchWatchStatus,
   pullOllamaModel,
@@ -21,12 +22,35 @@ import { WatchModeBar } from "./components/WatchModeBar";
 import type {
   ChatMessage,
   ConversationSummary,
+  DisplayInfo,
   GeminiSendResult,
   HealthStatus,
   MemoryName,
   OllamaPullProgress,
   WatchStatus,
 } from "./types";
+
+const DISPLAY_STORAGE_KEY = "wingman.watch.displayIndex";
+const DEFAULT_DISPLAYS: DisplayInfo[] = [
+  {
+    index: 1,
+    id: "1",
+    name: "Display 1 (Primary)",
+    width: 0,
+    height: 0,
+    primary: true,
+  },
+];
+
+function readSavedDisplayIndex(): number {
+  try {
+    const raw = window.localStorage.getItem(DISPLAY_STORAGE_KEY);
+    const parsed = raw ? Number.parseInt(raw, 10) : 1;
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+  } catch {
+    return 1;
+  }
+}
 
 const INITIAL_WATCH_STATUS: WatchStatus = {
   state: "stopped",
@@ -52,6 +76,10 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [editingMemory, setEditingMemory] = useState<MemoryName | null>(null);
   const [watchStatus, setWatchStatus] = useState<WatchStatus>(INITIAL_WATCH_STATUS);
+  const [displays, setDisplays] = useState<DisplayInfo[]>(DEFAULT_DISPLAYS);
+  const [selectedDisplayIndex, setSelectedDisplayIndex] = useState<number>(() =>
+    readSavedDisplayIndex(),
+  );
   const [watchBusy, setWatchBusy] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
@@ -95,13 +123,33 @@ export function App() {
     }
   }, []);
 
+  const applyDisplayList = useCallback((list: DisplayInfo[]) => {
+    const nextList = list.length > 0 ? list : DEFAULT_DISPLAYS;
+    setDisplays(nextList);
+    setSelectedDisplayIndex((current) => {
+      const stillPresent = nextList.some((d) => d.index === current);
+      if (stillPresent) return current;
+      const primary = nextList.find((d) => d.primary) ?? nextList[0];
+      const fallbackIndex = primary ? primary.index : 1;
+      try {
+        window.localStorage.setItem(DISPLAY_STORAGE_KEY, String(fallbackIndex));
+      } catch {
+        // ignore storage errors
+      }
+      return fallbackIndex;
+    });
+  }, []);
+
   useEffect(() => {
     void refreshHealth();
     void refreshConversations();
     void fetchWatchStatus()
       .then(setWatchStatus)
       .catch(() => {});
-  }, [refreshHealth, refreshConversations]);
+    void fetchDisplays()
+      .then(applyDisplayList)
+      .catch(() => {});
+  }, [refreshHealth, refreshConversations, applyDisplayList]);
 
   useEffect(() => {
     const bridge = window.wingmanDesktop;
@@ -109,10 +157,17 @@ export function App() {
     void bridge.checkOllama().then((res) => {
       setOllamaDesktopNotice(res.running ? null : res.message);
     });
-    return bridge.onOllamaStatus((res) => {
+    const unsubOllama = bridge.onOllamaStatus((res) => {
       setOllamaDesktopNotice(res.running ? null : res.message);
     });
-  }, []);
+    const unsubDisplays = bridge.onDisplaysChanged
+      ? bridge.onDisplaysChanged(applyDisplayList)
+      : () => {};
+    return () => {
+      unsubOllama();
+      unsubDisplays();
+    };
+  }, [applyDisplayList]);
 
   useEffect(() => {
     const source = new EventSource(apiUrl("/api/watch/events"));
@@ -218,11 +273,20 @@ export function App() {
     setStreaming(false);
   };
 
-  const handleWatchStart = async (region: string) => {
+  const handleSelectDisplay = (displayIndex: number) => {
+    setSelectedDisplayIndex(displayIndex);
+    try {
+      window.localStorage.setItem(DISPLAY_STORAGE_KEY, String(displayIndex));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleWatchStart = async (region: string, displayIndex: number) => {
     setWatchBusy(true);
     setWatchError(null);
     try {
-      const next = await startWatch(region);
+      const next = await startWatch(region, displayIndex);
       setWatchStatus(next);
     } catch (err) {
       setWatchError(err instanceof Error ? err.message : "Failed to start Watch Mode.");
@@ -438,9 +502,14 @@ export function App() {
       <main className="main-pane">
         <WatchModeBar
           status={watchStatus}
+          displays={displays}
+          selectedDisplayIndex={selectedDisplayIndex}
           busy={watchBusy}
           error={watchError}
-          onStart={(region) => void handleWatchStart(region)}
+          onSelectDisplay={handleSelectDisplay}
+          onStart={(region, displayIndex) =>
+            void handleWatchStart(region, displayIndex)
+          }
           onStop={() => void handleWatchStop()}
           onResume={() => void handleWatchResume()}
           onAskGemini={() => setApprovalOpen(true)}

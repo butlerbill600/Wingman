@@ -59,9 +59,19 @@ export interface RebuildIndexResult {
   total_chunks: number;
 }
 
+export interface DisplayInfo {
+  index: number;
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
 export interface WatchStatus {
   state: WatchState;
   region: string | null;
+  display_index?: number | null;
   interval_seconds: number;
   idle_timeout_seconds: number;
   last_capture_at: string | null;

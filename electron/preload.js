@@ -8,4 +8,10 @@ contextBridge.exposeInMainWorld("wingmanDesktop", {
     ipcRenderer.on("wingman:ollama-status", handler);
     return () => ipcRenderer.removeListener("wingman:ollama-status", handler);
   },
+  getDisplays: () => ipcRenderer.invoke("wingman:get-displays"),
+  onDisplaysChanged: (callback) => {
+    const handler = (_event, displays) => callback(displays);
+    ipcRenderer.on("wingman:displays-changed", handler);
+    return () => ipcRenderer.removeListener("wingman:displays-changed", handler);
+  },
 });
