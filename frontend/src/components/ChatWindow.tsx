@@ -10,7 +10,7 @@ import {
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
-import { Check, Copy, Send, Square, Terminal } from "lucide-react";
+import { Check, Copy, Send, Square } from "lucide-react";
 import type { ChatMessage } from "../types";
 
 interface ChatWindowProps {
@@ -155,7 +155,11 @@ export function ChatWindow({
         {messages.length === 0 ? (
           <div className="empty-state">
             <div className="empty-icon">
-              <Terminal size={24} />
+              <img
+                src="./icon.png"
+                alt="Wingman"
+                className="empty-icon-img"
+              />
             </div>
             <h1>Wingman</h1>
             <p>

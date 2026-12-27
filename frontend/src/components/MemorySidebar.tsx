@@ -130,7 +130,11 @@ export function MemorySidebar({
     <aside className="sidebar">
       <div className="sidebar-header">
         <div className="brand">
-          <span className="brand-mark">W</span>
+          <img
+            src="./icon.png"
+            alt="Wingman"
+            className="brand-mark-img"
+          />
           <div>
             <div className="brand-title">Wingman</div>
             <div className="brand-subtitle">Local-first assistant</div>

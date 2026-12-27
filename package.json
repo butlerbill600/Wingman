@@ -26,6 +26,7 @@
     "files": [
       "electron/**/*",
       "frontend/dist/**/*",
+      "build/icon.png",
       "package.json"
     ],
     "extraResources": [
@@ -43,6 +44,7 @@
       }
     ],
     "mac": {
+      "icon": "build/icon.icns",
       "category": "public.app-category.developer-tools",
       "target": [
         "dmg",
