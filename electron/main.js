@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, BrowserWindow, ipcMain, nativeImage } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -289,8 +289,18 @@ function stopManagedOllama() {
   );
 }
 
+function resolveAppIcon() {
+  const iconPath = path.join(getProjectRoot(), "build", "icon.png");
+  if (!fs.existsSync(iconPath)) {
+    return null;
+  }
+  const img = nativeImage.createFromPath(iconPath);
+  return img.isEmpty() ? null : { iconPath, img };
+}
+
 async function createMainWindow(initialOllamaStatus = null) {
   const isMac = process.platform === "darwin";
+  const resolvedIcon = resolveAppIcon();
 
   mainWindow = new BrowserWindow({
     width: 1240,
@@ -299,6 +309,7 @@ async function createMainWindow(initialOllamaStatus = null) {
     minHeight: 620,
     show: !IS_SMOKE_TEST,
     title: "Wingman",
+    ...(resolvedIcon ? { icon: resolvedIcon.iconPath } : {}),
     ...(isMac
       ? {
           titleBarStyle: "hiddenInset",
@@ -343,6 +354,11 @@ ipcMain.handle("wingman:check-ollama", async () => {
 });
 
 app.whenReady().then(async () => {
+  const resolvedIcon = resolveAppIcon();
+  if (process.platform === "darwin" && app.dock && resolvedIcon && !IS_SMOKE_TEST) {
+    app.dock.setIcon(resolvedIcon.img);
+  }
+
   let backendReady = false;
   let managedBackendSpawned = false;
 
