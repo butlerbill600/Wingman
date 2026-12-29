@@ -35,6 +35,10 @@ class Settings(BaseSettings):
         return self.data_dir / "backups"
 
     @property
+    def attachments_dir(self) -> Path:
+        return self.data_dir / "attachments"
+
+    @property
     def memory_file(self) -> Path:
         return self.data_dir / "memory.md"
 
@@ -50,6 +54,7 @@ class Settings(BaseSettings):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.conversations_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.attachments_dir.mkdir(parents=True, exist_ok=True)
 
 
 settings = Settings()

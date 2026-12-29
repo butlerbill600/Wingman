@@ -188,3 +188,28 @@ class MemoryManager:
         if not updated.lstrip().startswith("#"):
             return None
         return self.write_memory("memory", updated, backup=True)
+
+    def record_attachment_edit(
+        self,
+        *,
+        original_filename: str,
+        original_path: str,
+        original_created_at: str,
+        copy_filename: str,
+        copy_path: str,
+        copy_created_at: str,
+        summary: str,
+    ) -> dict[str, Any]:
+        current = self.read_memory("memory")["content"].rstrip()
+        section_header = "## Attached Files & Edited Copies"
+        entry = (
+            f"- **{copy_filename}** (edited copy of **{original_filename}**)\n"
+            f"  - Original: `{original_path}` (uploaded `{original_created_at}`)\n"
+            f"  - Edited Copy: `{copy_path}` (saved `{copy_created_at}`)\n"
+            f"  - Summary: {summary}"
+        )
+        if section_header in current:
+            updated = f"{current}\n{entry}"
+        else:
+            updated = f"{current}\n\n{section_header}\n{entry}"
+        return self.write_memory("memory", updated, backup=True)

@@ -1,7 +1,10 @@
 import type {
+  ApplyEditResponse,
+  AttachmentMeta,
   ChatMessage,
   ConversationDetail,
   ConversationSummary,
+  EditProposalResponse,
   GeminiPrepareResult,
   GeminiSendResult,
   HealthStatus,
@@ -108,10 +111,79 @@ export async function rebuildIndex(): Promise<RebuildIndexResult> {
   return (await response.json()) as RebuildIndexResult;
 }
 
+export async function uploadAttachments(
+  files: File[],
+): Promise<{ attachments: AttachmentMeta[]; vision_supported: boolean }> {
+  const form = new FormData();
+  for (const file of files) {
+    form.append("files", file);
+  }
+  const response = await fetch(apiUrl("/api/attachments/upload"), {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Attachment upload failed"));
+  }
+  return (await response.json()) as {
+    attachments: AttachmentMeta[];
+    vision_supported: boolean;
+  };
+}
+
+export async function proposeAttachmentEdit(
+  attachmentId: string,
+  proposedContent: string,
+  summary?: string,
+): Promise<EditProposalResponse> {
+  const response = await fetch(
+    apiUrl(`/api/attachments/${encodeURIComponent(attachmentId)}/propose-edit`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        proposed_content: proposedContent,
+        summary: summary ?? null,
+      }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to prepare edit diff"));
+  }
+  return (await response.json()) as EditProposalResponse;
+}
+
+export async function applyAttachmentEdit(
+  attachmentId: string,
+  params: {
+    proposedContent: string;
+    approved: boolean;
+    summary?: string;
+  },
+): Promise<ApplyEditResponse> {
+  const response = await fetch(
+    apiUrl(`/api/attachments/${encodeURIComponent(attachmentId)}/apply-edit`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        proposed_content: params.proposedContent,
+        approved: params.approved,
+        summary: params.summary ?? null,
+      }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await extractError(response, "Failed to save edited copy"));
+  }
+  return (await response.json()) as ApplyEditResponse;
+}
+
 export async function streamChat(
   params: {
     conversationId: string | null;
     messages: ChatMessage[];
+    attachmentIds?: string[];
     signal: AbortSignal;
   },
   callbacks: StreamCallbacks,
@@ -121,7 +193,8 @@ export async function streamChat(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       conversation_id: params.conversationId,
-      messages: params.messages,
+      messages: params.messages.map((m) => ({ role: m.role, content: m.content })),
+      attachment_ids: params.attachmentIds ?? [],
     }),
     signal: params.signal,
   });

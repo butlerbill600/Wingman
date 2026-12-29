@@ -104,6 +104,39 @@ class OllamaClient:
             "error": error,
         }
 
+    async def supports_vision(self, model: str | None = None) -> bool:
+        target_model = (model or self.default_model).strip()
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/show",
+                    json={"name": target_model},
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    caps = [str(c).lower() for c in (data.get("capabilities") or [])]
+                    if "vision" in caps:
+                        return True
+                    if caps:
+                        return False
+        except httpx.HTTPError:
+            pass
+
+        lowered = target_model.lower()
+        vision_hints = (
+            "gemma4",
+            "gemma3",
+            "llava",
+            "vision",
+            "qwen2.5vl",
+            "qwen2-vl",
+            "minicpm-v",
+            "moondream",
+            "bakllava",
+            "mistral-small3",
+        )
+        return any(hint in lowered for hint in vision_hints)
+
     async def stream_chat(
         self,
         messages: list[dict[str, Any]],
