@@ -26,10 +26,23 @@ class OllamaClient:
         base_url: str,
         default_model: str,
         embed_model: str = "nomic-embed-text",
+        temperature: float = 0.15,
+        top_p: float = 0.9,
+        num_ctx: int = 8192,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
         self.embed_model = embed_model
+        self.temperature = temperature
+        self.top_p = top_p
+        self.num_ctx = num_ctx
+
+    def _inference_options(self) -> dict[str, Any]:
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "num_ctx": self.num_ctx,
+        }
 
     async def check_health(self, model: str | None = None) -> dict[str, Any]:
         target_model = model or self.default_model
@@ -114,6 +127,7 @@ class OllamaClient:
             "model": target_model,
             "messages": messages,
             "stream": True,
+            "options": self._inference_options(),
         }
         timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
 
@@ -180,6 +194,7 @@ class OllamaClient:
             "model": target_model,
             "messages": messages,
             "stream": False,
+            "options": self._inference_options(),
         }
         timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
 
@@ -340,6 +355,7 @@ class OllamaClient:
                 }
             ],
             "stream": False,
+            "options": self._inference_options(),
         }
         timeout = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
         try:
