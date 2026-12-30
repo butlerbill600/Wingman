@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Download, RefreshCw, X } from "lucide-react";
 import {
   apiUrl,
   applyAttachmentEdit,
   deleteConversation,
   fetchConversation,
   fetchConversations,
+  fetchDisplays,
   fetchHealth,
   fetchWatchStatus,
   proposeAttachmentEdit,
+  pullOllamaModel,
   resumeWatch,
   startWatch,
   stopWatch,
@@ -25,14 +27,38 @@ import type {
   AttachmentMeta,
   ChatMessage,
   ConversationSummary,
+  DisplayInfo,
   EditProposalInput,
   EditProposalResponse,
   GeminiSendResult,
   HealthStatus,
   MemoryName,
+  OllamaPullProgress,
   PendingAttachment,
   WatchStatus,
 } from "./types";
+
+const DISPLAY_STORAGE_KEY = "wingman.watch.displayIndex";
+const DEFAULT_DISPLAYS: DisplayInfo[] = [
+  {
+    index: 1,
+    id: "1",
+    name: "Display 1 (Primary)",
+    width: 0,
+    height: 0,
+    primary: true,
+  },
+];
+
+function readSavedDisplayIndex(): number {
+  try {
+    const raw = window.localStorage.getItem(DISPLAY_STORAGE_KEY);
+    const parsed = raw ? Number.parseInt(raw, 10) : 1;
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+  } catch {
+    return 1;
+  }
+}
 
 const INITIAL_WATCH_STATUS: WatchStatus = {
   state: "stopped",
@@ -58,6 +84,10 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [editingMemory, setEditingMemory] = useState<MemoryName | null>(null);
   const [watchStatus, setWatchStatus] = useState<WatchStatus>(INITIAL_WATCH_STATUS);
+  const [displays, setDisplays] = useState<DisplayInfo[]>(DEFAULT_DISPLAYS);
+  const [selectedDisplayIndex, setSelectedDisplayIndex] = useState<number>(() =>
+    readSavedDisplayIndex(),
+  );
   const [watchBusy, setWatchBusy] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
@@ -67,8 +97,12 @@ export function App() {
   const [reviewingProposal, setReviewingProposal] = useState<EditProposalResponse | null>(null);
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [pullingModel, setPullingModel] = useState(false);
+  const [pullProgress, setPullProgress] = useState<OllamaPullProgress | null>(null);
+  const [pullError, setPullError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const pullAbortRef = useRef<AbortController | null>(null);
 
   const refreshHealth = useCallback(async () => {
     setHealthLoading(true);
@@ -102,13 +136,33 @@ export function App() {
     }
   }, []);
 
+  const applyDisplayList = useCallback((list: DisplayInfo[]) => {
+    const nextList = list.length > 0 ? list : DEFAULT_DISPLAYS;
+    setDisplays(nextList);
+    setSelectedDisplayIndex((current) => {
+      const stillPresent = nextList.some((d) => d.index === current);
+      if (stillPresent) return current;
+      const primary = nextList.find((d) => d.primary) ?? nextList[0];
+      const fallbackIndex = primary ? primary.index : 1;
+      try {
+        window.localStorage.setItem(DISPLAY_STORAGE_KEY, String(fallbackIndex));
+      } catch {
+        // ignore storage errors
+      }
+      return fallbackIndex;
+    });
+  }, []);
+
   useEffect(() => {
     void refreshHealth();
     void refreshConversations();
     void fetchWatchStatus()
       .then(setWatchStatus)
       .catch(() => {});
-  }, [refreshHealth, refreshConversations]);
+    void fetchDisplays()
+      .then(applyDisplayList)
+      .catch(() => {});
+  }, [refreshHealth, refreshConversations, applyDisplayList]);
 
   useEffect(() => {
     const bridge = window.wingmanDesktop;
@@ -116,10 +170,17 @@ export function App() {
     void bridge.checkOllama().then((res) => {
       setOllamaDesktopNotice(res.running ? null : res.message);
     });
-    return bridge.onOllamaStatus((res) => {
+    const unsubOllama = bridge.onOllamaStatus((res) => {
       setOllamaDesktopNotice(res.running ? null : res.message);
     });
-  }, []);
+    const unsubDisplays = bridge.onDisplaysChanged
+      ? bridge.onDisplaysChanged(applyDisplayList)
+      : () => {};
+    return () => {
+      unsubOllama();
+      unsubDisplays();
+    };
+  }, [applyDisplayList]);
 
   useEffect(() => {
     const source = new EventSource(apiUrl("/api/watch/events"));
@@ -225,11 +286,20 @@ export function App() {
     setStreaming(false);
   };
 
-  const handleWatchStart = async (region: string) => {
+  const handleSelectDisplay = (displayIndex: number) => {
+    setSelectedDisplayIndex(displayIndex);
+    try {
+      window.localStorage.setItem(DISPLAY_STORAGE_KEY, String(displayIndex));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleWatchStart = async (region: string, displayIndex: number) => {
     setWatchBusy(true);
     setWatchError(null);
     try {
-      const next = await startWatch(region);
+      const next = await startWatch(region, displayIndex);
       setWatchStatus(next);
     } catch (err) {
       setWatchError(err instanceof Error ? err.message : "Failed to start Watch Mode.");
@@ -273,6 +343,61 @@ export function App() {
         content: `**[Gemini · ${result.model}${result.image_sent ? " · with screenshot" : ""}]**\n\n${result.response}`,
       },
     ]);
+  };
+
+  const handleDownloadModel = async () => {
+    if (!health?.model || pullingModel) return;
+    setPullingModel(true);
+    setPullError(null);
+    setPullProgress({
+      model: health.model,
+      status: "Starting download…",
+      completed: 0,
+      total: 0,
+      percent: null,
+    });
+
+    const controller = new AbortController();
+    pullAbortRef.current = controller;
+    let errored = false;
+
+    try {
+      await pullOllamaModel(
+        { model: health.model, signal: controller.signal },
+        {
+          onProgress: (progress) => {
+            setPullProgress(progress);
+          },
+          onDone: () => {
+            setPullProgress(null);
+            setPullError(null);
+          },
+          onError: (message) => {
+            errored = true;
+            setPullError(message);
+          },
+        },
+      );
+      if (!errored) {
+        await refreshHealth();
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setPullProgress(null);
+      } else {
+        setPullError(err instanceof Error ? err.message : "Model download failed.");
+      }
+    } finally {
+      pullAbortRef.current = null;
+      setPullingModel(false);
+    }
+  };
+
+  const handleCancelDownload = () => {
+    pullAbortRef.current?.abort();
+    pullAbortRef.current = null;
+    setPullingModel(false);
+    setPullProgress(null);
   };
 
   const lastUserMessage =
@@ -476,6 +601,14 @@ export function App() {
 
   const isElectron = Boolean(window.wingmanDesktop?.isElectron);
 
+  const modelMissing = Boolean(
+    !healthLoading && health && health.ollama_reachable && !health.model_available,
+  );
+  const showOfflineBanner = Boolean(
+    (!healthLoading && health && !health.ollama_reachable && health.error) ||
+      (!healthLoading && !health && ollamaDesktopNotice),
+  );
+
   return (
     <div className={`app-shell ${isElectron ? "app-shell--electron" : ""}`}>
       <MemorySidebar
@@ -492,22 +625,24 @@ export function App() {
       <main className="main-pane">
         <WatchModeBar
           status={watchStatus}
+          displays={displays}
+          selectedDisplayIndex={selectedDisplayIndex}
           busy={watchBusy}
           error={watchError}
-          onStart={(region) => void handleWatchStart(region)}
+          onSelectDisplay={handleSelectDisplay}
+          onStart={(region, displayIndex) =>
+            void handleWatchStart(region, displayIndex)
+          }
           onStop={() => void handleWatchStop()}
           onResume={() => void handleWatchResume()}
           onAskGemini={() => setApprovalOpen(true)}
         />
 
-        {((!healthLoading && health && !health.ok && health.error) ||
-          ollamaDesktopNotice) && (
+        {showOfflineBanner && (
           <div className="health-banner" role="alert">
             <AlertTriangle size={16} className="health-banner-icon" />
             <span className="health-banner-text">
-              {health && !health.ok && health.error
-                ? health.error
-                : ollamaDesktopNotice}
+              {health?.error || ollamaDesktopNotice}
             </span>
             <button
               type="button"
@@ -524,6 +659,72 @@ export function App() {
               <RefreshCw size={13} />
               <span>Retry</span>
             </button>
+          </div>
+        )}
+
+        {modelMissing && health && (
+          <div className="model-setup-banner" role="status">
+            <div className="model-setup-top">
+              <div className="model-setup-info">
+                <div className="model-setup-title">
+                  Model <code>{health.model}</code> is not installed locally
+                </div>
+                <div className="model-setup-subtitle">
+                  {pullError ? (
+                    <span className="model-setup-error">{pullError}</span>
+                  ) : pullingModel && pullProgress ? (
+                    <span>
+                      {pullProgress.percent !== null
+                        ? `Downloading ${health.model}… ${Math.round(pullProgress.percent)}%`
+                        : `${pullProgress.status}…`}
+                    </span>
+                  ) : (
+                    <span>
+                      Download it from Ollama to start chatting privately on your Mac.
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="model-setup-actions">
+                {pullingModel ? (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleCancelDownload}
+                  >
+                    <X size={13} />
+                    <span>Cancel</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void handleDownloadModel()}
+                  >
+                    {pullError ? <RefreshCw size={13} /> : <Download size={13} />}
+                    <span>{pullError ? "Retry" : "Download Model"}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {pullingModel && (
+              <div className="model-progress-track" aria-label="Model download progress">
+                <div
+                  className={`model-progress-fill ${
+                    pullProgress?.percent === null || pullProgress?.percent === undefined
+                      ? "model-progress-fill--indeterminate"
+                      : ""
+                  }`}
+                  style={
+                    pullProgress?.percent !== null && pullProgress?.percent !== undefined
+                      ? { width: `${Math.min(100, Math.max(0, pullProgress.percent))}%` }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
           </div>
         )}
 

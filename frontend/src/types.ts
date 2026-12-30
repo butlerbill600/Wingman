@@ -114,9 +114,19 @@ export interface RebuildIndexResult {
   total_chunks: number;
 }
 
+export interface DisplayInfo {
+  index: number;
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
 export interface WatchStatus {
   state: WatchState;
   region: string | null;
+  display_index?: number | null;
   interval_seconds: number;
   idle_timeout_seconds: number;
   last_capture_at: string | null;
@@ -149,6 +159,21 @@ export interface GeminiSendResult {
   model: string;
   max_output_tokens: number;
   image_sent: boolean;
+}
+
+export interface OllamaPullProgress {
+  model: string;
+  status: string;
+  completed: number;
+  total: number;
+  percent: number | null;
+  digest?: string | null;
+}
+
+export interface OllamaPullCallbacks {
+  onProgress: (progress: OllamaPullProgress) => void;
+  onDone: (data: { model: string; status: string }) => void;
+  onError: (message: string) => void;
 }
 
 export interface StreamCallbacks {

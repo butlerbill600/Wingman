@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     local_chat_model: str = "gemma4:12b-mlx"
     local_embed_model: str = "nomic-embed-text"
+    ollama_temperature: float = 0.15
+    ollama_top_p: float = 0.9
+    ollama_num_ctx: int = 8192
 
     watch_interval_seconds: int = 15
     watch_idle_timeout_seconds: int = 300

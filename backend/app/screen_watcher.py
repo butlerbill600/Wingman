@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
+import json
 import os
 import re
 import subprocess
@@ -19,7 +21,7 @@ from .ollama_client import OllamaClient, OllamaError
 WatchState = Literal["stopped", "watching", "paused"]
 REGION_RE = re.compile(r"^\d+,\d+,\d+,\d+$")
 
-CaptureFn = Callable[[str | None], bytes]
+CaptureFn = Callable[..., bytes]
 VisionFn = Callable[[bytes], Awaitable[str]]
 
 
@@ -47,9 +49,83 @@ def validate_region(region: str | None) -> str | None:
     return cleaned
 
 
-def capture_screen_png(region: str | None = None) -> bytes:
-    """Capture screen (or x,y,w,h region) via macOS screencapture and delete temp file immediately."""
+def validate_display_index(display_index: int | None) -> int | None:
+    if display_index is None:
+        return None
+    if display_index < 1 or display_index > 16:
+        raise ValueError("Display index must be between 1 and 16.")
+    return display_index
+
+
+def list_macos_displays() -> list[dict[str, Any]]:
+    fallback = [
+        {
+            "index": 1,
+            "id": "1",
+            "name": "Display 1 (Primary)",
+            "width": 0,
+            "height": 0,
+            "primary": True,
+        }
+    ]
+    try:
+        proc = subprocess.run(
+            ["system_profiler", "SPDisplaysDataType", "-json"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return fallback
+        data = json.loads(proc.stdout)
+        gpus = data.get("SPDisplaysDataType") or []
+        displays: list[dict[str, Any]] = []
+        for gpu in gpus:
+            for ndrv in gpu.get("spdisplays_ndrvs") or []:
+                res_str = str(ndrv.get("_spdisplays_resolution") or "")
+                m = re.search(r"(\d+)\s*x\s*(\d+)", res_str)
+                width = int(m.group(1)) if m else 0
+                height = int(m.group(2)) if m else 0
+                is_primary = str(ndrv.get("spdisplays_main") or "").lower() == "spdisplays_yes"
+                raw_name = str(ndrv.get("_name") or f"Display {len(displays) + 1}").strip()
+                displays.append(
+                    {
+                        "index": len(displays) + 1,
+                        "id": str(ndrv.get("_spdisplays_displayID") or len(displays) + 1),
+                        "name": f"{raw_name} (Primary)" if is_primary else raw_name,
+                        "width": width,
+                        "height": height,
+                        "primary": is_primary,
+                    }
+                )
+        if not displays:
+            return fallback
+        displays.sort(key=lambda d: (not d["primary"], d["index"]))
+        for idx, item in enumerate(displays, start=1):
+            item["index"] = idx
+        return displays
+    except Exception:
+        return fallback
+
+
+def _run_screencapture(cmd: list[str], tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+
+def capture_screen_png(
+    region: str | None = None,
+    display_index: int | None = None,
+) -> bytes:
+    """Capture screen (region or specific 1-indexed display) via macOS screencapture."""
     safe_region = validate_region(region)
+    safe_display = validate_display_index(display_index)
     fd, tmp_name = tempfile.mkstemp(prefix="wingman-watch-", suffix=".png")
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -57,16 +133,22 @@ def capture_screen_png(region: str | None = None) -> bytes:
     cmd = ["screencapture", "-x", "-t", "png"]
     if safe_region:
         cmd.extend(["-R", safe_region])
+    elif safe_display is not None:
+        cmd.extend(["-D", str(safe_display)])
     cmd.append(str(tmp_path))
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        proc = _run_screencapture(cmd, tmp_path)
+        # If a specific external display fails (e.g. disconnected), fall back cleanly to primary display
+        if (
+            (proc.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0)
+            and not safe_region
+            and safe_display is not None
+            and safe_display > 1
+        ):
+            fallback_cmd = ["screencapture", "-x", "-t", "png", "-D", "1", str(tmp_path)]
+            proc = _run_screencapture(fallback_cmd, tmp_path)
+
         if proc.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
             stderr = (proc.stderr or "").strip()
             detail = f" ({stderr})" if stderr else ""
@@ -98,6 +180,7 @@ class ScreenWatcher:
         self.ollama_client = ollama_client
         self.state: WatchState = "stopped"
         self.region: str | None = None
+        self.display_index: int | None = None
         self.last_hash: str | None = None
         self.last_change_monotonic: float | None = None
         self.last_capture_at: str | None = None
@@ -118,6 +201,7 @@ class ScreenWatcher:
         return {
             "state": self.state,
             "region": self.region,
+            "display_index": self.display_index,
             "interval_seconds": self.cfg.watch_interval_seconds,
             "idle_timeout_seconds": self.cfg.watch_idle_timeout_seconds,
             "last_capture_at": self.last_capture_at,
@@ -151,8 +235,13 @@ class ScreenWatcher:
     def get_latest_frame_bytes(self) -> bytes | None:
         return self._latest_frame_bytes
 
-    def start(self, region: str | None = None) -> dict[str, Any]:
+    def start(
+        self,
+        region: str | None = None,
+        display_index: int | None = None,
+    ) -> dict[str, Any]:
         self.region = validate_region(region)
+        self.display_index = validate_display_index(display_index)
         self.state = "watching"
         self.error = None
         self.idle_prompted = False
@@ -220,7 +309,18 @@ class ScreenWatcher:
         do_capture = capture_fn or capture_screen_png
 
         try:
-            frame_bytes = await asyncio.to_thread(do_capture, self.region)
+            if capture_fn is None:
+                frame_bytes = await asyncio.to_thread(
+                    capture_screen_png, self.region, self.display_index
+                )
+            else:
+                param_count = len(inspect.signature(do_capture).parameters)
+                if param_count >= 2:
+                    frame_bytes = await asyncio.to_thread(
+                        do_capture, self.region, self.display_index
+                    )
+                else:
+                    frame_bytes = await asyncio.to_thread(do_capture, self.region)
         except (ScreenCaptureError, ValueError) as exc:
             self.error = str(exc)
             self.state = "paused"

@@ -32,7 +32,7 @@ from .gemini_client import GeminiClient, GeminiError, GeminiRateLimitError
 from .memory_manager import MemoryManager, MemoryName
 from .ollama_client import OllamaClient, OllamaError
 from .privacy_gate import PrivacyGateError, redact_text
-from .screen_watcher import ScreenWatcher
+from .screen_watcher import ScreenWatcher, list_macos_displays
 from .style_analyzer import analyze_and_update_style
 from .vector_store import VectorStore
 
@@ -40,9 +40,20 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Wingman, a concise, privacy-first local AI assistant and coding companion. "
-    "Provide clear explanations and well-formatted Markdown code blocks with language tags. "
-    "When Watch Mode is active, you have live visibility into the user's screen through the "
-    "Watch Mode context and any attached screenshot frame."
+    "Provide clear explanations and well-formatted Markdown code blocks with language tags.\n\n"
+    "## General Knowledge & Personal Context\n"
+    "- Answer questions on any topic using your full general knowledge, just like a standard assistant. "
+    "Do NOT refuse or hesitate to answer general-knowledge questions simply because a topic is not in `memory.md` or past conversations.\n"
+    "- Whenever relevant to the user's question, check and prioritize the provided personal context first: "
+    "`memory.md` (Persistent User Memory), `style_profile.md` (Writing Style Adaptation), "
+    "the current conversation history, past transcripts/semantic search results, and Watch Mode screen content.\n"
+    "- When Watch Mode is active, you have live visibility into the user's screen through the "
+    "Watch Mode context and any attached screenshot frame.\n\n"
+    "## Honesty & Precision\n"
+    "- If a question asks about something specific to the user's past, files, or personal context that is not present in the provided context, "
+    "or about a factual detail you genuinely are not sure about (or that falls after your knowledge cutoff), "
+    "say \"I don't know\" rather than guessing.\n"
+    "- Never invent or fabricate personal memories, past conversations, file paths, CLI flags, APIs, or citations."
 )
 
 
@@ -115,6 +126,7 @@ class MemoryExtractRequest(BaseModel):
 
 class WatchStartRequest(BaseModel):
     region: str | None = None
+    display_index: int | None = None
 
 
 class GeminiPrepareRequest(BaseModel):
@@ -129,6 +141,10 @@ class GeminiSendRequest(BaseModel):
     image_explicitly_approved: bool = False
 
 
+class OllamaPullRequest(BaseModel):
+    model: str | None = None
+
+
 def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -137,6 +153,9 @@ ollama_client = OllamaClient(
     base_url=settings.ollama_base_url,
     default_model=settings.local_chat_model,
     embed_model=settings.local_embed_model,
+    temperature=settings.ollama_temperature,
+    top_p=settings.ollama_top_p,
+    num_ctx=settings.ollama_num_ctx,
 )
 memory_manager = MemoryManager(settings)
 vector_store = VectorStore(settings)
@@ -223,15 +242,59 @@ async def health() -> dict[str, Any]:
     return status
 
 
+@app.get("/api/ollama/models")
+async def ollama_models() -> dict[str, Any]:
+    return await ollama_client.check_health()
+
+
+@app.post("/api/ollama/pull")
+async def ollama_pull(
+    request: Request,
+    payload: OllamaPullRequest | None = None,
+) -> StreamingResponse:
+    target_model = (payload.model if payload and payload.model else settings.local_chat_model).strip()
+
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            async for progress in ollama_client.pull_model(target_model):
+                if await request.is_disconnected():
+                    break
+                if progress.get("done"):
+                    yield _sse_event("done", {"model": target_model, "status": "success"})
+                    return
+                yield _sse_event("progress", progress)
+            yield _sse_event("done", {"model": target_model, "status": "success"})
+        except OllamaError as exc:
+            yield _sse_event("error", {"message": str(exc)})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.get("/api/watch/status")
 async def watch_status() -> dict[str, Any]:
     return screen_watcher.status()
 
 
+@app.get("/api/watch/displays")
+async def watch_displays() -> dict[str, Any]:
+    return {"displays": await asyncio.to_thread(list_macos_displays)}
+
+
 @app.post("/api/watch/start")
 async def watch_start(payload: WatchStartRequest | None = None) -> dict[str, Any]:
     try:
-        return screen_watcher.start(payload.region if payload else None)
+        return screen_watcher.start(
+            region=payload.region if payload else None,
+            display_index=payload.display_index if payload else None,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
