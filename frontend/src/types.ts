@@ -1,10 +1,65 @@
 export type Role = "user" | "assistant" | "system";
 export type MemoryName = "memory" | "style_profile";
 export type WatchState = "stopped" | "watching" | "paused";
+export type AttachmentKind = "text" | "document" | "image" | "video" | "binary";
+
+export interface AttachmentMeta {
+  id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  kind: AttachmentKind;
+  stored_path: string;
+  created_at: string;
+  extraction_note?: string | null;
+  truncated?: boolean;
+  editable: boolean;
+  has_extracted_text?: boolean;
+  previewUrl?: string;
+}
+
+export interface PendingAttachment {
+  localId: string;
+  file: File;
+  previewUrl?: string;
+  status: "uploading" | "ready" | "error";
+  meta?: AttachmentMeta;
+  error?: string;
+}
+
+export interface EditProposalInput {
+  attachment_id: string;
+  summary: string;
+  proposed_content: string;
+}
+
+export interface EditProposalResponse {
+  attachment_id: string;
+  original_filename: string;
+  original_path: string;
+  copy_filename: string;
+  copy_path: string;
+  diff: string;
+  proposed_content: string;
+  summary: string;
+}
+
+export interface ApplyEditResponse {
+  attachment_id: string;
+  original_filename: string;
+  original_path: string;
+  original_created_at: string;
+  copy_id: string;
+  copy_filename: string;
+  copy_path: string;
+  created_at: string;
+  summary: string;
+}
 
 export interface ChatMessage {
   role: Role;
   content: string;
+  attachments?: AttachmentMeta[];
 }
 
 export interface ConversationSummary {

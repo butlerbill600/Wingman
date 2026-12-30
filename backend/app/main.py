@@ -8,11 +8,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from .attachments import (
+    AttachmentError,
+    AttachmentStore,
+    build_attachments_prompt_section,
+)
 from .config import settings
 from .conversations import (
     conversation_path,
@@ -86,6 +91,18 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
     messages: list[ChatMessage] = Field(..., min_length=1)
+    attachment_ids: list[str] = Field(default_factory=list)
+
+
+class AttachmentProposeEditRequest(BaseModel):
+    proposed_content: str = Field(...)
+    summary: str | None = None
+
+
+class AttachmentApplyEditRequest(BaseModel):
+    proposed_content: str = Field(...)
+    approved: bool = False
+    summary: str | None = None
 
 
 class MemoryUpdateRequest(BaseModel):
@@ -125,6 +142,7 @@ memory_manager = MemoryManager(settings)
 vector_store = VectorStore(settings)
 screen_watcher = ScreenWatcher(settings, ollama_client=ollama_client)
 gemini_client = GeminiClient(settings)
+attachment_store = AttachmentStore(settings)
 _background_tasks: set[asyncio.Task[None]] = set()
 
 
@@ -420,6 +438,101 @@ async def rebuild_vector_index() -> dict[str, Any]:
     return summary
 
 
+@app.post("/api/attachments/upload")
+async def upload_attachments(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided.")
+
+    saved: list[dict[str, Any]] = []
+    for upload in files:
+        raw_bytes = await upload.read()
+        try:
+            meta = attachment_store.save_upload(
+                filename=upload.filename,
+                content_type=upload.content_type,
+                raw_bytes=raw_bytes,
+            )
+            saved.append(meta)
+        except AttachmentError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    has_images = any(item["kind"] == "image" for item in saved)
+    vision_supported = await ollama_client.supports_vision() if has_images else True
+    return {
+        "attachments": saved,
+        "vision_supported": vision_supported,
+    }
+
+
+@app.get("/api/attachments/{attachment_id}")
+async def get_attachment_meta(attachment_id: str) -> dict[str, Any]:
+    try:
+        raw = attachment_store.get_attachment(attachment_id)
+    except AttachmentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return attachment_store._public_meta(raw)
+
+
+@app.post("/api/attachments/{attachment_id}/propose-edit")
+async def propose_attachment_edit(
+    attachment_id: str,
+    payload: AttachmentProposeEditRequest,
+) -> dict[str, Any]:
+    try:
+        return attachment_store.propose_edit(
+            attachment_id=attachment_id,
+            proposed_content=payload.proposed_content,
+            summary=payload.summary,
+        )
+    except AttachmentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/attachments/{attachment_id}/apply-edit")
+async def apply_attachment_edit(
+    attachment_id: str,
+    payload: AttachmentApplyEditRequest,
+) -> dict[str, Any]:
+    if not payload.approved:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit user approval is required before saving an edited copy.",
+        )
+    try:
+        result = attachment_store.apply_edit_copy(
+            attachment_id=attachment_id,
+            proposed_content=payload.proposed_content,
+            approved=payload.approved,
+            summary=payload.summary,
+        )
+    except AttachmentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    memory_manager.record_attachment_edit(
+        original_filename=result["original_filename"],
+        original_path=result["original_path"],
+        original_created_at=result["original_created_at"],
+        copy_filename=result["copy_filename"],
+        copy_path=result["copy_path"],
+        copy_created_at=result["created_at"],
+        summary=result["summary"],
+    )
+
+    try:
+        await vector_store.index_file(settings.memory_file, ollama_client.embed_text)
+    except OllamaError as exc:
+        logger.debug("Skipping memory.md indexing after copy edit: %s", exc)
+
+    try:
+        from pathlib import Path
+
+        await vector_store.index_file(Path(result["copy_path"]), ollama_client.embed_text)
+    except OllamaError as exc:
+        logger.debug("Skipping edited copy indexing: %s", exc)
+
+    return result
+
+
 @app.post("/api/chat")
 async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
     if payload.conversation_id:
@@ -436,6 +549,13 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
         "",
     )
 
+    loaded_attachments: list[dict[str, Any]] = []
+    for att_id in payload.attachment_ids:
+        try:
+            loaded_attachments.append(attachment_store.get_attachment(att_id))
+        except AttachmentError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     if any(m["role"] == "system" for m in raw_messages):
         model_messages: list[dict[str, Any]] = [dict(m) for m in raw_messages]
     else:
@@ -443,6 +563,11 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
         watch_is_active = watch_status_snapshot.get("state") == "watching"
         frame_bytes = (
             screen_watcher.get_latest_frame_bytes() if watch_is_active else None
+        )
+
+        has_image_attachments = any(a["kind"] == "image" for a in loaded_attachments)
+        vision_supported = (
+            await ollama_client.supports_vision() if has_image_attachments else True
         )
 
         system_prompt = await memory_manager.build_system_prompt(
@@ -456,15 +581,30 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
             watch_status_snapshot,
             has_attached_image=frame_bytes is not None,
         )
-        full_system_prompt = f"{system_prompt}\n\n{watch_section}"
+        attachments_section = build_attachments_prompt_section(
+            loaded_attachments,
+            vision_supported=vision_supported,
+        )
+        prompt_parts = [system_prompt, watch_section]
+        if attachments_section:
+            prompt_parts.append(attachments_section)
+        full_system_prompt = "\n\n".join(prompt_parts)
 
         chat_turns: list[dict[str, Any]] = [dict(m) for m in raw_messages]
+        attached_images: list[str] = []
         if frame_bytes is not None:
+            attached_images.append(base64.b64encode(frame_bytes).decode("ascii"))
+        if vision_supported:
+            for att in loaded_attachments:
+                if att["kind"] == "image":
+                    b64_img = attachment_store.get_image_base64(att["id"])
+                    if b64_img:
+                        attached_images.append(b64_img)
+
+        if attached_images:
             for idx in range(len(chat_turns) - 1, -1, -1):
                 if chat_turns[idx]["role"] == "user":
-                    chat_turns[idx]["images"] = [
-                        base64.b64encode(frame_bytes).decode("ascii")
-                    ]
+                    chat_turns[idx]["images"] = attached_images
                     break
 
         model_messages = [
@@ -472,7 +612,17 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
             *chat_turns,
         ]
 
-    persisted_messages = [m for m in raw_messages if m["role"] in {"user", "assistant"}]
+    persisted_messages = [dict(m) for m in raw_messages if m["role"] in {"user", "assistant"}]
+    if loaded_attachments:
+        for idx in range(len(persisted_messages) - 1, -1, -1):
+            if persisted_messages[idx]["role"] == "user":
+                att_refs = ", ".join(
+                    f"{a['filename']} ({a['id']})" for a in loaded_attachments
+                )
+                persisted_messages[idx]["content"] = (
+                    f"{persisted_messages[idx]['content']}\n\n[Attachments: {att_refs}]"
+                )
+                break
 
     async def event_stream() -> AsyncIterator[str]:
         assistant_chunks: list[str] = []

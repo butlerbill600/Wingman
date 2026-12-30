@@ -2,27 +2,35 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import {
   apiUrl,
+  applyAttachmentEdit,
   deleteConversation,
   fetchConversation,
   fetchConversations,
   fetchHealth,
   fetchWatchStatus,
+  proposeAttachmentEdit,
   resumeWatch,
   startWatch,
   stopWatch,
   streamChat,
+  uploadAttachments,
 } from "./api";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { AttachmentEditModal } from "./components/AttachmentEditModal";
 import { ChatWindow } from "./components/ChatWindow";
 import { MemoryEditorModal } from "./components/MemoryEditorModal";
 import { MemorySidebar } from "./components/MemorySidebar";
 import { WatchModeBar } from "./components/WatchModeBar";
 import type {
+  AttachmentMeta,
   ChatMessage,
   ConversationSummary,
+  EditProposalInput,
+  EditProposalResponse,
   GeminiSendResult,
   HealthStatus,
   MemoryName,
+  PendingAttachment,
   WatchStatus,
 } from "./types";
 
@@ -54,6 +62,11 @@ export function App() {
   const [watchError, setWatchError] = useState<string | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [ollamaDesktopNotice, setOllamaDesktopNotice] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [visionWarning, setVisionWarning] = useState<string | null>(null);
+  const [reviewingProposal, setReviewingProposal] = useState<EditProposalResponse | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -265,11 +278,120 @@ export function App() {
   const lastUserMessage =
     [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
 
+  const handleAttachFiles = async (files: File[]) => {
+    setError(null);
+    const items: PendingAttachment[] = files.map((file) => ({
+      localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
+      status: "uploading",
+    }));
+    setPendingAttachments((prev) => [...prev, ...items]);
+
+    try {
+      const result = await uploadAttachments(files);
+      if (!result.vision_supported) {
+        setVisionWarning(
+          `Active model (${health?.model ?? "current model"}) is not vision-capable; image metadata was stored, but pixels won't be sent.`,
+        );
+      }
+      setPendingAttachments((prev) =>
+        prev.map((entry) => {
+          const idx = items.findIndex((it) => it.localId === entry.localId);
+          if (idx === -1) return entry;
+          const uploadedMeta = result.attachments[idx];
+          if (!uploadedMeta) {
+            return { ...entry, status: "error", error: "Upload response missing." };
+          }
+          return {
+            ...entry,
+            status: "ready",
+            meta: { ...uploadedMeta, previewUrl: entry.previewUrl },
+          };
+        }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Attachment upload failed.";
+      setPendingAttachments((prev) =>
+        prev.map((entry) =>
+          items.some((it) => it.localId === entry.localId)
+            ? { ...entry, status: "error", error: msg }
+            : entry,
+        ),
+      );
+    }
+  };
+
+  const handleRemoveAttachment = (localId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  };
+
+  const handleReviewEditProposal = async (proposal: EditProposalInput) => {
+    setEditError(null);
+    try {
+      const prepared = await proposeAttachmentEdit(
+        proposal.attachment_id,
+        proposal.proposed_content,
+        proposal.summary,
+      );
+      setReviewingProposal(prepared);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not prepare copy edit diff.",
+      );
+    }
+  };
+
+  const handleApproveEditCopy = async () => {
+    if (!reviewingProposal) return;
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const saved = await applyAttachmentEdit(reviewingProposal.attachment_id, {
+        proposedContent: reviewingProposal.proposed_content,
+        approved: true,
+        summary: reviewingProposal.summary,
+      });
+      setReviewingProposal(null);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content:
+            `Saved edited copy **\`${saved.copy_filename}\`** (original \`${saved.original_filename}\` was left untouched).\n\n` +
+            `- **Copy path:** \`${saved.copy_path}\`\n` +
+            `- **Original path:** \`${saved.original_path}\`\n` +
+            `- **Recorded in memory:** Both versions are indexed in \`memory.md\` for future reference.`,
+        },
+      ]);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : "Failed to save edited copy.");
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const handleSend = async (text: string) => {
     setError(null);
-    const userMessage: ChatMessage = { role: "user", content: text };
+    const readyMetas: AttachmentMeta[] = pendingAttachments
+      .filter((item) => item.status === "ready" && item.meta)
+      .map((item) => item.meta as AttachmentMeta);
+    const attachmentIds = readyMetas.map((m) => m.id);
+
+    const userMessage: ChatMessage = {
+      role: "user",
+      content: text,
+      attachments: readyMetas.length > 0 ? readyMetas : undefined,
+    };
     const nextHistory = [...messages, userMessage];
     setMessages([...nextHistory, { role: "assistant", content: "" }]);
+    setPendingAttachments((prev) => prev.filter((item) => item.status !== "ready"));
     setStreaming(true);
 
     const controller = new AbortController();
@@ -282,6 +404,7 @@ export function App() {
         {
           conversationId: activeConversationId,
           messages: nextHistory,
+          attachmentIds,
           signal: controller.signal,
         },
         {
@@ -409,6 +532,12 @@ export function App() {
           streaming={streaming}
           error={error}
           activeModel={health?.model ?? "gemma4:12b-mlx"}
+          pendingAttachments={pendingAttachments}
+          visionWarning={visionWarning}
+          onAttachFiles={(files) => void handleAttachFiles(files)}
+          onRemoveAttachment={handleRemoveAttachment}
+          onDismissVisionWarning={() => setVisionWarning(null)}
+          onReviewEditProposal={(prop) => void handleReviewEditProposal(prop)}
           onSend={(text) => void handleSend(text)}
           onStop={handleStop}
         />
@@ -425,6 +554,19 @@ export function App() {
         hasWatchFrame={watchStatus.has_frame}
         onClose={() => setApprovalOpen(false)}
         onComplete={handleGeminiComplete}
+      />
+
+      <AttachmentEditModal
+        proposal={reviewingProposal}
+        saving={editSaving}
+        error={editError}
+        onApprove={() => void handleApproveEditCopy()}
+        onCancel={() => {
+          if (!editSaving) {
+            setReviewingProposal(null);
+            setEditError(null);
+          }
+        }}
       />
     </div>
   );
